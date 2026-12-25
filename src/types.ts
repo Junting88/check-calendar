@@ -1,5 +1,7 @@
 export type CheckType = 'receivable' | 'payable'; // receivable: 應收票據, payable: 應付票據
 
+export type SyncStatus = 'synced' | 'pending' | 'error';
+
 export interface CheckRecord {
   id: string;
   type: CheckType;
@@ -17,6 +19,8 @@ export interface CheckRecord {
   driveFileId?: string; // Google Drive 檔案 ID
   driveFileUrl?: string; // Google Drive 檢視連結
   archivedYear?: number; // 若已年度歸檔，標記歸檔年份（例如 2025）
+  syncStatus?: SyncStatus; // 本機與雲端同步狀態
+  deletedAt?: string; // 軟刪除時間戳（離線刪除防呆，待同步清除雲端後移除）
   createdAt: string;
   updatedAt: string;
 }
@@ -26,6 +30,8 @@ export interface AppSettings {
   googleClientId: string;
   googleSpreadsheetId: string;
   googleDriveRootFolderId: string;
+  googleQrCardFileId?: string;
+  googleQrCardUrl?: string;
   photoMaxWidth: number; // 預設 1600
   photoQuality: number; // 預設 0.78
   lastSyncedAt?: string;
@@ -43,6 +49,12 @@ export interface OcrResult {
   dueDate?: string; // YYYY-MM-DD
   rawRocDate?: string; // 原始辨識到的民國日期，方便核對
   confidenceNote?: string;
+}
+
+export interface SyncProgress {
+  step: number;
+  totalSteps: number;
+  message: string;
 }
 
 export type ActiveTab = 'calendar' | 'remit' | 'stats' | 'settings';

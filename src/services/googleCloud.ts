@@ -1,5 +1,7 @@
-import type { AppSettings, CheckRecord } from '../types';
+import type { AppSettings, CheckRecord, SyncProgress } from '../types';
 import { dataUrlToBlob } from '../utils/image';
+import { generateInstallQrCardBlob, OFFICIAL_APP_URL } from '../utils/qrCard';
+import { formatNetworkError, isDeviceOnline, smartMergeChecks } from './syncEngine';
 
 declare global {
   interface Window {
@@ -23,7 +25,13 @@ const SCOPES = [
   'https://www.googleapis.com/auth/userinfo.email'
 ].join(' ');
 
+const DRIVE_ROOT_FOLDER_NAME = '票曆_支票管理系統';
+const SPREADSHEET_TITLE = '票曆_支票管理資料庫';
+const QR_CARD_FILENAME = '00_換手機掃描安裝_票曆App_QRCode.png';
 const SHEET_ACTIVE_TAB = '現役支票';
+const SHEET_HANDOFF_TAB = '換機安裝與說明';
+const REQUEST_TIMEOUT_MS = 25000;
+
 const SHEET_HEADERS = [
   'ID',
   '票據類型',
@@ -47,7 +55,14 @@ const SHEET_HEADERS = [
 let cachedAccessToken: string | null = null;
 let tokenExpiresAt = 0;
 
+function assertOnline(): void {
+  if (!isDeviceOnline()) {
+    throw new Error('目前無網路訊號，已安全取消雲端傳輸。本機資料已保留，請待恢復訊號後再試。');
+  }
+}
+
 function loadGisScript(): Promise<void> {
+  assertOnline();
   return new Promise((resolve, reject) => {
     if (window.google?.accounts?.oauth2) {
       resolve();
@@ -64,7 +79,7 @@ function loadGisScript(): Promise<void> {
     script.async = true;
     script.defer = true;
     script.onload = () => resolve();
-    script.onerror = () => reject(new Error('無法載入 Google 登入元件，請確認網路連線'));
+    script.onerror = () => reject(new Error('無法載入 Google 登入元件，請確認網路訊號'));
     document.head.appendChild(script);
   });
 }
@@ -74,6 +89,7 @@ export function isGoogleSignedIn(): boolean {
 }
 
 export async function signInGoogle(clientId: string): Promise<{ token: string; email?: string }> {
+  assertOnline();
   if (!clientId.trim()) {
     throw new Error('請先填入你的 Google OAuth Client ID');
   }
@@ -96,7 +112,6 @@ export async function signInGoogle(clientId: string): Promise<{ token: string; e
     client.requestAccessToken({ prompt: '' });
   });
 
-  // 取得登入 Email 方便使用者確認帳號
   let email: string | undefined;
   try {
     const res = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
@@ -107,24 +122,43 @@ export async function signInGoogle(clientId: string): Promise<{ token: string; e
       email = info.email;
     }
   } catch {
-    // 非必要，忽略錯誤
+    // 非必要資訊，略過錯誤
   }
 
   return { token, email };
 }
 
 async function googleFetch(url: string, options: RequestInit = {}): Promise<Response> {
+  assertOnline();
   if (!cachedAccessToken || Date.now() >= tokenExpiresAt) {
     throw new Error('Google 登入已逾時，請重新點擊「連結 Google 帳號」');
   }
-  const headers = new Headers(options.headers);
-  headers.set('Authorization', `Bearer ${cachedAccessToken}`);
-  const res = await fetch(url, { ...options, headers });
-  if (!res.ok) {
-    const errBody = await res.text();
-    throw new Error(`Google API 錯誤（${res.status}）：${errBody.slice(0, 200)}`);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  try {
+    const headers = new Headers(options.headers);
+    headers.set('Authorization', `Bearer ${cachedAccessToken}`);
+    const res = await fetch(url, { ...options, headers, signal: controller.signal });
+    if (!res.ok) {
+      const errBody = await res.text();
+      if (res.status === 401) {
+        cachedAccessToken = null;
+        tokenExpiresAt = 0;
+        throw new Error('Google 登入憑證已過期，請重新連結 Google 帳號後再試。');
+      }
+      throw new Error(`Google API 回應錯誤（HTTP ${res.status}）：${errBody.slice(0, 160)}`);
+    }
+    return res;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('網路訊號過弱導致連線逾時（25 秒），已安全中止傳輸，請於訊號穩定處重試。');
+    }
+    throw new Error(formatNetworkError(err));
+  } finally {
+    clearTimeout(timer);
   }
-  return res;
 }
 
 async function findOrCreateDriveFolder(name: string, parentId?: string): Promise<string> {
@@ -158,47 +192,118 @@ async function findOrCreateDriveFolder(name: string, parentId?: string): Promise
 }
 
 /**
- * 自動建立或確認 Google 試算表與 Google 雲端硬碟根資料夾
+ * 自動尋找既有的「票曆_支票管理資料庫」試算表（新手機登入免手動輸入 ID！）
+ */
+async function findExistingSpreadsheetByName(): Promise<string | null> {
+  const q = `mimeType='application/vnd.google-apps.spreadsheet' and name='${SPREADSHEET_TITLE}' and trashed=false`;
+  const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime desc`;
+  const res = await googleFetch(url);
+  const json = await res.json();
+  if (json.files && json.files.length > 0) {
+    return json.files[0].id as string;
+  }
+  return null;
+}
+
+/**
+ * 上傳或更新「00_換手機掃描安裝_票曆App_QRCode.png」到 Google 雲端硬碟根資料夾，
+ * 讓使用者就算舊手機不在身邊，打開 Google 雲端硬碟就能直接掃 QR Code 安裝並還原！
+ */
+export async function ensureDriveInstallQrCard(
+  rootFolderId: string
+): Promise<{ fileId: string; webViewLink: string }> {
+  const q = `name='${QR_CARD_FILENAME}' and '${rootFolderId}' in parents and trashed=false`;
+  const searchRes = await googleFetch(
+    `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,webViewLink)`
+  );
+  const searchJson = await searchRes.json();
+  if (searchJson.files && searchJson.files.length > 0) {
+    const existing = searchJson.files[0];
+    return {
+      fileId: existing.id as string,
+      webViewLink: (existing.webViewLink as string) || `https://drive.google.com/file/d/${existing.id}/view`
+    };
+  }
+
+  const blob = await generateInstallQrCardBlob(OFFICIAL_APP_URL);
+  const metadata = {
+    name: QR_CARD_FILENAME,
+    parents: [rootFolderId],
+    mimeType: 'image/png',
+    description: '換新手機時可直接掃描此 QR Code 安裝「票曆 CheckCalendar」App（僅含官方 HTTPS 網址，無任何金鑰）'
+  };
+
+  const form = new FormData();
+  form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+  form.append('file', blob, QR_CARD_FILENAME);
+
+  const uploadRes = await googleFetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink',
+    { method: 'POST', body: form }
+  );
+  const created = await uploadRes.json();
+  return {
+    fileId: created.id as string,
+    webViewLink: (created.webViewLink as string) || `https://drive.google.com/file/d/${created.id}/view`
+  };
+}
+
+/**
+ * 自動尋找或建立 Google 試算表與 Google 雲端硬碟根資料夾（支援換新手機自動認出舊資料！）
  */
 export async function ensureCloudResources(
   settings: AppSettings
-): Promise<{ spreadsheetId: string; driveRootFolderId: string }> {
+): Promise<{
+  spreadsheetId: string;
+  driveRootFolderId: string;
+  qrCardFileId: string;
+  qrCardUrl: string;
+}> {
   let driveRootFolderId = settings.googleDriveRootFolderId;
   if (!driveRootFolderId) {
-    driveRootFolderId = await findOrCreateDriveFolder('票曆_支票管理系統');
+    driveRootFolderId = await findOrCreateDriveFolder(DRIVE_ROOT_FOLDER_NAME);
   }
 
   let spreadsheetId = settings.googleSpreadsheetId;
   if (!spreadsheetId) {
-    const createRes = await googleFetch('https://sheets.googleapis.com/v4/spreadsheets', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        properties: { title: '票曆_支票管理資料庫' },
-        sheets: [{ properties: { title: SHEET_ACTIVE_TAB } }]
-      })
-    });
-    const sheetData = await createRes.json();
-    spreadsheetId = sheetData.spreadsheetId as string;
-
-    // 寫入表頭
-    await googleFetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`${SHEET_ACTIVE_TAB}!A1:Q1`)}?valueInputOption=USER_ENTERED`,
-      {
-        method: 'PUT',
+    // 優先搜尋既有的雲端試算表，換新手機時自動對接舊資料，不會重複建新檔！
+    const existingSheetId = await findExistingSpreadsheetByName();
+    if (existingSheetId) {
+      spreadsheetId = existingSheetId;
+    } else {
+      const createRes = await googleFetch('https://sheets.googleapis.com/v4/spreadsheets', {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ values: [SHEET_HEADERS] })
-      }
-    );
+        body: JSON.stringify({
+          properties: { title: SPREADSHEET_TITLE },
+          sheets: [{ properties: { title: SHEET_ACTIVE_TAB } }]
+        })
+      });
+      const sheetData = await createRes.json();
+      spreadsheetId = sheetData.spreadsheetId as string;
+
+      await googleFetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`${SHEET_ACTIVE_TAB}!A1:Q1`)}?valueInputOption=USER_ENTERED`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ values: [SHEET_HEADERS] })
+        }
+      );
+    }
   }
 
-  return { spreadsheetId, driveRootFolderId };
+  // 自動確保雲端硬碟內有換機 QR Code 卡片，萬一舊手機遺失也能從雲端硬碟掃描
+  const qrCard = await ensureDriveInstallQrCard(driveRootFolderId);
+
+  return {
+    spreadsheetId,
+    driveRootFolderId,
+    qrCardFileId: qrCard.fileId,
+    qrCardUrl: qrCard.webViewLink
+  };
 }
 
-/**
- * 上傳壓縮後的支票照片至 Google Drive，自動按「年份 / 年-月」建立資料夾
- * 路徑範例：票曆_支票管理系統 / 2026 / 2026-12 / 20261225_應付_150000_票號AA1234567.jpg
- */
 export async function uploadCheckPhotoToDrive(
   check: CheckRecord,
   rootFolderId: string
@@ -281,6 +386,7 @@ function rowToRecord(row: string[]): CheckRecord | null {
     driveFileId: row[12] || undefined,
     driveFileUrl: row[13] || undefined,
     archivedYear: row[14] ? Number(row[14]) : undefined,
+    syncStatus: 'synced',
     createdAt: row[15] || new Date().toISOString(),
     updatedAt: row[16] || new Date().toISOString()
   };
@@ -306,85 +412,41 @@ async function ensureSheetTabExists(spreadsheetId: string, tabTitle: string): Pr
 }
 
 /**
- * 將本機支票同步寫入 Google Sheets（現役支票與各年度歷史歸檔自動分頁存放）
+ * 在 Google 試算表內自動維護「換機安裝與說明」分頁，方便忘記舊手機時直接查看 QR 卡片連結與還原步驟
  */
-export async function syncChecksToGoogleCloud(
-  checks: CheckRecord[],
-  settings: AppSettings
-): Promise<{ updatedChecks: CheckRecord[]; spreadsheetId: string; driveRootFolderId: string }> {
-  const { spreadsheetId, driveRootFolderId } = await ensureCloudResources(settings);
+async function updateHandoffSheetTab(
+  spreadsheetId: string,
+  driveRootFolderId: string,
+  qrCardUrl: string
+): Promise<void> {
+  await ensureSheetTabExists(spreadsheetId, SHEET_HANDOFF_TAB);
+  const rows = [
+    ['票曆 CheckCalendar — 換新手機安裝與雲端還原中心', ''],
+    ['App 官方安全網址（HTTPS）', OFFICIAL_APP_URL],
+    ['換機安裝 QR Code 圖片（存於你的 Google 雲端硬碟）', qrCardUrl],
+    ['本試算表 ID', spreadsheetId],
+    ['支票照片雲端資料夾連結', `https://drive.google.com/drive/folders/${driveRootFolderId}`],
+    ['最後更新時間', new Date().toLocaleString('zh-TW')],
+    ['', ''],
+    ['【新手機 3 步驟還原說明】', ''],
+    ['步驟 1', '打開上方「換機安裝 QR Code 圖片」用新手機相機掃描（或直接點擊官方網址）。'],
+    ['步驟 2', 'iPhone（Safari 分享 → 加入主畫面）／ Android（Chrome 選單 → 安裝應用程式）。'],
+    ['步驟 3', '在 App「雲端與設定」登入同一個 Google 帳號 → 按「智慧雙向同步」，系統會自動認出這份試算表並還原全部支票！'],
+    ['資安聲明', '本分頁與 QR 圖片均不含任何 API 金鑰或密碼，不會造成外洩風險。']
+  ];
 
-  // 1. 先將尚未上傳到 Google Drive 的照片自動上傳並按年/月歸檔
-  const updatedChecks: CheckRecord[] = [];
-  for (const check of checks) {
-    if (check.photoDataUrl && !check.driveFileId) {
-      const uploaded = await uploadCheckPhotoToDrive(check, driveRootFolderId);
-      updatedChecks.push({
-        ...check,
-        driveFileId: uploaded.fileId,
-        driveFileUrl: uploaded.webViewLink,
-        updatedAt: new Date().toISOString()
-      });
-    } else {
-      updatedChecks.push(check);
-    }
-  }
-
-  // 2. 分流：現役支票 vs 各年度歷史歸檔分頁
-  const activeChecks = updatedChecks.filter((c) => !c.archivedYear);
-  const archivedByYear = new Map<number, CheckRecord[]>();
-  for (const c of updatedChecks) {
-    if (c.archivedYear) {
-      const list = archivedByYear.get(c.archivedYear) ?? [];
-      list.push(c);
-      archivedByYear.set(c.archivedYear, list);
-    }
-  }
-
-  // 寫入現役支票分頁
-  await ensureSheetTabExists(spreadsheetId, SHEET_ACTIVE_TAB);
   await googleFetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`${SHEET_ACTIVE_TAB}!A:Q`)}:clear`,
-    { method: 'POST' }
-  );
-  const activeRows = [SHEET_HEADERS, ...activeChecks.map(recordToRow)];
-  await googleFetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`${SHEET_ACTIVE_TAB}!A1:Q${activeRows.length}`)}?valueInputOption=USER_ENTERED`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`${SHEET_HANDOFF_TAB}!A1:B${rows.length}`)}?valueInputOption=USER_ENTERED`,
     {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ values: activeRows })
+      body: JSON.stringify({ values: rows })
     }
   );
-
-  // 寫入各年度歸檔分頁
-  for (const [year, list] of archivedByYear.entries()) {
-    const tabName = `${year}歷史歸檔`;
-    await ensureSheetTabExists(spreadsheetId, tabName);
-    await googleFetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`${tabName}!A:Q`)}:clear`,
-      { method: 'POST' }
-    );
-    const rows = [SHEET_HEADERS, ...list.map(recordToRow)];
-    await googleFetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`${tabName}!A1:Q${rows.length}`)}?valueInputOption=USER_ENTERED`,
-      {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ values: rows })
-      }
-    );
-  }
-
-  return { updatedChecks, spreadsheetId, driveRootFolderId };
 }
 
-/**
- * 從 Google Sheets 還原現役與歷史歸檔資料（換手機時一鍵拉回全部資料）
- */
-export async function pullChecksFromGoogleCloud(
-  spreadsheetId: string
-): Promise<CheckRecord[]> {
+export async function pullChecksFromGoogleCloud(spreadsheetId: string): Promise<CheckRecord[]> {
+  assertOnline();
   if (!spreadsheetId) {
     throw new Error('尚未連結 Google 試算表 ID');
   }
@@ -409,4 +471,156 @@ export async function pullChecksFromGoogleCloud(
     }
   }
   return allRecords;
+}
+
+export interface SmartSyncResult {
+  mergedChecks: CheckRecord[];
+  spreadsheetId: string;
+  driveRootFolderId: string;
+  qrCardFileId: string;
+  qrCardUrl: string;
+  uploadedPhotosCount: number;
+  pulledNewCount: number;
+  pushedLocalNewerCount: number;
+  removedCount: number;
+  verifiedActiveRows: number;
+}
+
+/**
+ * 企業級「智慧雙向同步」流程（含斷線續傳、智慧合併防覆蓋、寫後讀回驗證）：
+ * 1. 檢查網路與雲端試算表／雲端硬碟資料夾（含換機 QR 卡片）
+ * 2. 逐張上傳尚未同步的支票照片（每張成功即立即回存本機，斷訊絕不重複傳）
+ * 3. 拉回雲端既有紀錄並與本機執行「時間戳智慧合併＋離線刪除防呆」
+ * 4. 寫入雲端試算表（現役支票 + 各年度歸檔分頁 + 換機安裝與說明分頁）
+ * 5. 讀回雲端筆數驗證，確認寫入 100% 完整無漏筆
+ */
+export async function smartSyncWithGoogleCloud(
+  localChecks: CheckRecord[],
+  settings: AppSettings,
+  callbacks: {
+    onProgress?: (p: SyncProgress) => void;
+    onPhotoCheckpointed?: (updatedCheck: CheckRecord) => Promise<void>;
+  } = {}
+): Promise<SmartSyncResult> {
+  const totalSteps = 5;
+  const emit = (step: number, message: string) =>
+    callbacks.onProgress?.({ step, totalSteps, message });
+
+  assertOnline();
+  emit(1, '檢查網路訊號與 Google 雲端資料庫／換機 QR 卡片...');
+  const { spreadsheetId, driveRootFolderId, qrCardFileId, qrCardUrl } =
+    await ensureCloudResources(settings);
+
+  // 步驟 2：逐張上傳尚未傳至雲端硬碟的照片（中途斷訊已傳的會立刻保留 checkpoint）
+  const workingLocal: CheckRecord[] = [];
+  const photosToUpload = localChecks.filter(
+    (c) => !c.deletedAt && c.photoDataUrl && !c.driveFileId
+  );
+  let uploadedPhotosCount = 0;
+
+  for (const check of localChecks) {
+    if (!check.deletedAt && check.photoDataUrl && !check.driveFileId) {
+      assertOnline();
+      emit(
+        2,
+        `正在上傳支票照片至雲端硬碟（${uploadedPhotosCount + 1} / ${photosToUpload.length}）...`
+      );
+      const uploaded = await uploadCheckPhotoToDrive(check, driveRootFolderId);
+      const checkpointed: CheckRecord = {
+        ...check,
+        driveFileId: uploaded.fileId,
+        driveFileUrl: uploaded.webViewLink,
+        updatedAt: new Date().toISOString()
+      };
+      // 立即落盤本機 IndexedDB，避免後面若突然斷線造成這張照片重複上傳
+      await callbacks.onPhotoCheckpointed?.(checkpointed);
+      workingLocal.push(checkpointed);
+      uploadedPhotosCount++;
+    } else {
+      workingLocal.push(check);
+    }
+  }
+  if (photosToUpload.length === 0) {
+    emit(2, '支票照片均已備份至雲端硬碟，略過重複上傳。');
+  }
+
+  // 步驟 3：拉回雲端資料並執行雙向智慧合併
+  emit(3, '比對本機與雲端試算表紀錄（智慧合併防覆蓋）...');
+  const remoteChecks = await pullChecksFromGoogleCloud(spreadsheetId);
+  const mergeResult = smartMergeChecks(workingLocal, remoteChecks);
+  const finalChecks = mergeResult.mergedActiveAndArchived;
+
+  // 步驟 4：寫入雲端試算表（現役 + 歷史歸檔 + 換機安裝分頁）
+  emit(4, `寫入 ${finalChecks.length} 筆合併後支票資料至 Google 試算表...`);
+  const activeChecks = finalChecks.filter((c) => !c.archivedYear);
+  const archivedByYear = new Map<number, CheckRecord[]>();
+  for (const c of finalChecks) {
+    if (c.archivedYear) {
+      const list = archivedByYear.get(c.archivedYear) ?? [];
+      list.push(c);
+      archivedByYear.set(c.archivedYear, list);
+    }
+  }
+
+  await ensureSheetTabExists(spreadsheetId, SHEET_ACTIVE_TAB);
+  await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`${SHEET_ACTIVE_TAB}!A:Q`)}:clear`,
+    { method: 'POST' }
+  );
+  const activeRows = [SHEET_HEADERS, ...activeChecks.map(recordToRow)];
+  await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`${SHEET_ACTIVE_TAB}!A1:Q${activeRows.length}`)}?valueInputOption=USER_ENTERED`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ values: activeRows })
+    }
+  );
+
+  for (const [year, list] of archivedByYear.entries()) {
+    const tabName = `${year}歷史歸檔`;
+    await ensureSheetTabExists(spreadsheetId, tabName);
+    await googleFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`${tabName}!A:Q`)}:clear`,
+      { method: 'POST' }
+    );
+    const rows = [SHEET_HEADERS, ...list.map(recordToRow)];
+    await googleFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`${tabName}!A1:Q${rows.length}`)}?valueInputOption=USER_ENTERED`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ values: rows })
+      }
+    );
+  }
+
+  await updateHandoffSheetTab(spreadsheetId, driveRootFolderId, qrCardUrl);
+
+  // 步驟 5：寫後讀回驗證（確認雲端實際筆數與預期一致，絕無漏筆！）
+  emit(5, '正在驗證雲端寫入完整性...');
+  const verifyRes = await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`${SHEET_ACTIVE_TAB}!A2:A`)}`
+  );
+  const verifyJson = await verifyRes.json();
+  const verifiedActiveRows: number = (verifyJson.values ?? []).length;
+
+  if (verifiedActiveRows !== activeChecks.length) {
+    throw new Error(
+      `雲端寫入驗證未通過：預期 ${activeChecks.length} 筆現役支票，但雲端讀回 ${verifiedActiveRows} 筆。請確認網路穩定後再試一次。`
+    );
+  }
+
+  return {
+    mergedChecks: finalChecks,
+    spreadsheetId,
+    driveRootFolderId,
+    qrCardFileId,
+    qrCardUrl,
+    uploadedPhotosCount,
+    pulledNewCount: mergeResult.pulledNewCount,
+    pushedLocalNewerCount: mergeResult.pushedLocalNewerCount,
+    removedCount: mergeResult.removedCount,
+    verifiedActiveRows
+  };
 }

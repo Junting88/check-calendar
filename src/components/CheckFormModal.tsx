@@ -6,6 +6,7 @@ import {
   ImagePlus,
   Loader2,
   Sparkles,
+  WifiOff,
   X
 } from 'lucide-react';
 import type { AppSettings, CheckRecord, CheckType, OcrResult } from '../types';
@@ -13,11 +14,12 @@ import { TAIWAN_BANKS, findBankByCode } from '../data/taiwanBanks';
 import { compressCheckPhoto } from '../utils/image';
 import { formatBytes, formatRocDate, getTodayISO, parseRocToIsoDate } from '../utils/format';
 import { recognizeCheckWithGemini, simulateCheckOcr } from '../services/geminiOcr';
+import { formatNetworkError, isDeviceOnline } from '../services/syncEngine';
 
 interface CheckFormModalProps {
   initialRecord?: CheckRecord | null;
   defaultDate?: string;
-  startWithCamera?: boolean;
+  isOnline: boolean;
   existingChecks: CheckRecord[];
   settings: AppSettings;
   onSave: (record: CheckRecord) => void;
@@ -27,6 +29,7 @@ interface CheckFormModalProps {
 export function CheckFormModal({
   initialRecord,
   defaultDate,
+  isOnline,
   existingChecks,
   settings,
   onSave,
@@ -62,15 +65,44 @@ export function CheckFormModal({
   const [ocrInfo, setOcrInfo] = useState<OcrResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<string>('');
 
-  // 重複支票號碼即時檢查
+  // 重複支票號碼即時檢查（排除已刪除紀錄）
   const duplicateCheck = checkNumber.trim()
     ? existingChecks.find(
         (c) =>
+          !c.deletedAt &&
           c.id !== initialRecord?.id &&
           c.checkNumber.trim().toUpperCase() === checkNumber.trim().toUpperCase() &&
           (!bankName.trim() || c.bankName.includes(bankName.trim().slice(0, 4)))
       )
     : undefined;
+
+  async function runAiOcrOnCurrentPhoto(dataUrl: string) {
+    if (!isDeviceOnline()) {
+      setOcrInfo({
+        confidenceNote:
+          '目前無網路訊號：支票照片已壓縮並安全保存在本機！你可以直接對照上方原圖手動填入，或待有訊號後再點「編輯 → 重新 AI 辨識」。'
+      });
+      return;
+    }
+    if (!settings.geminiApiKey.trim()) {
+      setOcrInfo({
+        confidenceNote:
+          '照片已匯入並置頂方便對照！目前尚未設定 Gemini API Key，你可直接對照上方照片填寫，或點「模擬 AI 辨識體驗」測試自動填表。'
+      });
+      return;
+    }
+
+    setOcrLoading(true);
+    setErrorMsg('');
+    try {
+      const result = await recognizeCheckWithGemini(dataUrl, settings.geminiApiKey);
+      applyOcrResult(result);
+    } catch (err) {
+      setErrorMsg(formatNetworkError(err));
+    } finally {
+      setOcrLoading(false);
+    }
+  }
 
   async function handleFileSelected(file: File | undefined) {
     if (!file) return;
@@ -88,20 +120,10 @@ export function CheckFormModal({
       setCompressionInfo(
         `照片已自動最佳化：${formatBytes(compressed.originalBytes)} → ${formatBytes(compressed.compressedBytes)}（${compressed.width}×${compressed.height}）`
       );
-
-      // 若已設定 Gemini API Key 則進行真實 AI 支票辨識，否則提示可用模擬填入或手動對照輸入
-      if (settings.geminiApiKey.trim()) {
-        const result = await recognizeCheckWithGemini(compressed.dataUrl, settings.geminiApiKey);
-        applyOcrResult(result);
-      } else {
-        setOcrInfo({
-          confidenceNote:
-            '照片已匯入並置頂方便對照！目前尚未設定 Gemini API Key，你可直接對照上方照片填寫，或點「模擬 AI 辨識體驗」測試自動填表。'
-        });
-      }
+      setOcrLoading(false);
+      await runAiOcrOnCurrentPhoto(compressed.dataUrl);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '處理支票照片時發生錯誤');
-    } finally {
       setOcrLoading(false);
     }
   }
@@ -177,9 +199,13 @@ export function CheckFormModal({
       remitBatchNote: initialRecord?.remitBatchNote,
       note: note.trim() || undefined,
       photoDataUrl,
-      driveFileId: initialRecord?.driveFileId,
-      driveFileUrl: initialRecord?.driveFileUrl,
+      // 若使用者更換了新照片，清除舊 driveFileId 以便下次同步上傳新照片
+      driveFileId:
+        photoDataUrl !== initialRecord?.photoDataUrl ? undefined : initialRecord?.driveFileId,
+      driveFileUrl:
+        photoDataUrl !== initialRecord?.photoDataUrl ? undefined : initialRecord?.driveFileUrl,
       archivedYear: initialRecord?.archivedYear,
+      syncStatus: 'pending',
       createdAt: initialRecord?.createdAt ?? now,
       updatedAt: now
     };
@@ -197,7 +223,9 @@ export function CheckFormModal({
               {isEditing ? '編輯支票資料' : '拍照匯入／新增支票'}
             </h2>
             <p className="text-xs text-slate-500">
-              拍照自動壓縮並支援台灣支票 AI 辨識（民國年與大小寫金額防呆）
+              {isOnline
+                ? '拍照自動壓縮並支援台灣支票 AI 辨識（民國年與大小寫金額防呆）'
+                : '離線模式：可照常拍照壓縮並存於本機，待恢復訊號再辨識或同步'}
             </p>
           </div>
           <button
@@ -211,6 +239,15 @@ export function CheckFormModal({
 
         {/* 內容可滾動區 */}
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+          {!isOnline && (
+            <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              <WifiOff className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+              <span>
+                目前無網路訊號：拍照與存檔完全正常（資料與照片皆安全存於手機本機），AI 辨識與雲端同步會等恢復訊號後再進行。
+              </span>
+            </div>
+          )}
+
           {/* 拍照／相簿匯入區塊 */}
           <div className="rounded-2xl border border-dashed border-slate-300 bg-slate-50/70 p-3.5">
             <input
@@ -264,7 +301,17 @@ export function CheckFormModal({
                     <ImagePlus className="h-3.5 w-3.5" />
                     更換相簿照片
                   </button>
-                  {!settings.geminiApiKey.trim() && (
+                  {settings.geminiApiKey.trim() ? (
+                    <button
+                      type="button"
+                      disabled={ocrLoading || !isOnline}
+                      onClick={() => runAiOcrOnCurrentPhoto(photoDataUrl)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-40"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      {isOnline ? '重新 AI 辨識此照片' : '無訊號（待連線辨識）'}
+                    </button>
+                  ) : (
                     <button
                       type="button"
                       onClick={handleRunSimulateOcr}
@@ -299,8 +346,10 @@ export function CheckFormModal({
                 </div>
                 <p className="mt-2 text-xs text-slate-500">
                   {settings.geminiApiKey.trim()
-                    ? '已連結 Gemini AI：拍照後自動辨識金額、票號、銀行、收款人與民國到期日'
-                    : '未設定 API Key 也可先拍照留存原圖，並於下方核對輸入（或點此試用模擬辨識）'}
+                    ? isOnline
+                      ? '已連結 Gemini AI：拍照後自動辨識金額、票號、銀行、收款人與民國到期日'
+                      : '離線狀態下可先拍照留存於本機，待恢復網路後隨時一鍵補辨識'
+                    : '未設定 API Key 也可先拍照留存原圖，並於下方核對輸入'}
                 </p>
                 {!settings.geminiApiKey.trim() && (
                   <button
@@ -326,7 +375,7 @@ export function CheckFormModal({
           )}
           {ocrInfo?.confidenceNote && !ocrInfo.amountMismatchWarning && (
             <div className="rounded-xl border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-xs text-blue-800">
-              <div className="font-medium">AI 辨識說明</div>
+              <div className="font-medium">辨識提示</div>
               <div className="mt-0.5">{ocrInfo.confidenceNote}</div>
               {ocrInfo.amountChinese && (
                 <div className="mt-1 text-blue-700">

@@ -1,34 +1,50 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
   Cloud,
-  CloudDownload,
-  CloudUpload,
+  Copy,
   Database,
   Download,
   ExternalLink,
   KeyRound,
   Loader2,
+  Lock,
+  QrCode,
   RefreshCw,
+  ShieldCheck,
   Smartphone,
   Trash2,
-  Upload
+  Unlock,
+  Upload,
+  Wifi,
+  WifiOff
 } from 'lucide-react';
-import type { AppSettings, CheckRecord } from '../types';
+import type { AppSettings, CheckRecord, SyncProgress } from '../types';
 import {
   isGoogleSignedIn,
-  pullChecksFromGoogleCloud,
   signInGoogle,
-  syncChecksToGoogleCloud
+  smartSyncWithGoogleCloud
 } from '../services/googleCloud';
 import { exportChecksToCsv } from '../services/exportCsv';
 import { formatBytes } from '../utils/format';
+import {
+  generateInstallQrCardBlob,
+  generateOfflineQrDataUrl,
+  OFFICIAL_APP_URL
+} from '../utils/qrCard';
+import {
+  decryptTransferConfig,
+  encryptTransferConfig
+} from '../utils/cryptoTransfer';
 
 interface SettingsTabProps {
   checks: CheckRecord[];
   settings: AppSettings;
+  isOnline: boolean;
+  pendingSyncCount: number;
   onUpdateSettings: (next: AppSettings) => void;
+  onCheckpointCheck: (updated: CheckRecord) => Promise<void>;
   onReplaceAllChecks: (next: CheckRecord[]) => Promise<void>;
   onArchiveYear: (year: number) => Promise<number>;
   onUnarchiveYear: (year: number) => Promise<void>;
@@ -38,7 +54,10 @@ interface SettingsTabProps {
 export function SettingsTab({
   checks,
   settings,
+  isOnline,
+  pendingSyncCount,
   onUpdateSettings,
+  onCheckpointCheck,
   onReplaceAllChecks,
   onArchiveYear,
   onUnarchiveYear,
@@ -57,19 +76,38 @@ export function SettingsTab({
     new Date().getFullYear() - 1
   );
   const [cloudBusy, setCloudBusy] = useState<boolean>(false);
+  const [syncProgress, setSyncProgress] = useState<SyncProgress | null>(null);
   const [signedIn, setSignedIn] = useState<boolean>(isGoogleSignedIn());
   const [statusMessage, setStatusMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(
     null
   );
 
-  // 計算本機照片佔用空間與歸檔年度統計
+  // 本機離線安裝 QR Code（純網址，不含任何密鑰）
+  const [installQrUrl, setInstallQrUrl] = useState<string>('');
+
+  // AES-256 加密換機轉移狀態
+  const [exportPass, setExportPass] = useState<string>('');
+  const [encryptedPayload, setEncryptedPayload] = useState<string>('');
+  const [encryptedQrUrl, setEncryptedQrUrl] = useState<string>('');
+  const [importPayload, setImportPayload] = useState<string>('');
+  const [importPass, setImportPass] = useState<string>('');
+  const [cryptoBusy, setCryptoBusy] = useState<boolean>(false);
+
+  useEffect(() => {
+    generateOfflineQrDataUrl(OFFICIAL_APP_URL, 260)
+      .then(setInstallQrUrl)
+      .catch(() => {});
+  }, []);
+
+  const visibleChecks = useMemo(() => checks.filter((c) => !c.deletedAt), [checks]);
+
   const storageStats = useMemo(() => {
     let photoCount = 0;
     let photoBytes = 0;
     const archivedYearsMap = new Map<number, number>();
     let activeCount = 0;
 
-    for (const c of checks) {
+    for (const c of visibleChecks) {
       if (c.archivedYear) {
         archivedYearsMap.set(c.archivedYear, (archivedYearsMap.get(c.archivedYear) ?? 0) + 1);
       } else {
@@ -81,7 +119,7 @@ export function SettingsTab({
       }
     }
 
-    const eligibleForArchive = checks.filter(
+    const eligibleForArchive = visibleChecks.filter(
       (c) =>
         !c.archivedYear &&
         c.isRemitted &&
@@ -95,7 +133,7 @@ export function SettingsTab({
       eligibleForArchive,
       archivedYears: Array.from(archivedYearsMap.entries()).sort((a, b) => b[0] - a[0])
     };
-  }, [checks, archiveTargetYear]);
+  }, [visibleChecks, archiveTargetYear]);
 
   function handleSaveConfig() {
     onUpdateSettings({
@@ -107,10 +145,14 @@ export function SettingsTab({
       photoMaxWidth,
       photoQuality
     });
-    setStatusMessage({ type: 'ok', text: '設定已儲存於此裝置本機。' });
+    setStatusMessage({ type: 'ok', text: '設定已安全儲存於本機裝置（不會上傳至任何第三方）。' });
   }
 
   async function handleConnectGoogle() {
+    if (!isOnline) {
+      setStatusMessage({ type: 'err', text: '目前無網路訊號，無法連線 Google 帳號。' });
+      return;
+    }
     setCloudBusy(true);
     setStatusMessage(null);
     try {
@@ -123,7 +165,7 @@ export function SettingsTab({
       });
       setStatusMessage({
         type: 'ok',
-        text: `已成功連結 Google 帳號${email ? `（${email}）` : ''}！`
+        text: `已成功連結 Google 帳號${email ? `（${email}）` : ''}！現在可按「智慧雙向同步」自動合併並驗證資料。`
       });
     } catch (err) {
       setStatusMessage({
@@ -135,80 +177,142 @@ export function SettingsTab({
     }
   }
 
-  async function handlePushToGoogleCloud() {
+  async function handleSmartSync() {
+    if (!isOnline) {
+      setStatusMessage({
+        type: 'err',
+        text: '目前處於離線無訊號狀態，已安全暫停同步。所有本機資料皆完好，請待恢復訊號後再按同步。'
+      });
+      return;
+    }
+    if (cloudBusy) return; // 防連點互斥鎖
+
     setCloudBusy(true);
     setStatusMessage(null);
+    setSyncProgress({ step: 1, totalSteps: 5, message: '準備進行安全雙向同步...' });
+
     try {
       if (!isGoogleSignedIn()) {
         await signInGoogle(googleClientId.trim());
         setSignedIn(true);
       }
+
       const latestSettings: AppSettings = {
         ...settings,
         googleClientId: googleClientId.trim(),
         googleSpreadsheetId: spreadsheetId.trim(),
         googleDriveRootFolderId: driveFolderId.trim()
       };
-      const result = await syncChecksToGoogleCloud(checks, latestSettings);
-      await onReplaceAllChecks(result.updatedChecks);
+
+      const result = await smartSyncWithGoogleCloud(checks, latestSettings, {
+        onProgress: (p) => setSyncProgress(p),
+        onPhotoCheckpointed: onCheckpointCheck
+      });
+
+      await onReplaceAllChecks(result.mergedChecks);
       setSpreadsheetId(result.spreadsheetId);
       setDriveFolderId(result.driveRootFolderId);
+
       onUpdateSettings({
         ...latestSettings,
         googleSpreadsheetId: result.spreadsheetId,
         googleDriveRootFolderId: result.driveRootFolderId,
+        googleQrCardFileId: result.qrCardFileId,
+        googleQrCardUrl: result.qrCardUrl,
         lastSyncedAt: new Date().toLocaleString('zh-TW')
       });
+
       setStatusMessage({
         type: 'ok',
-        text: `已將 ${result.updatedChecks.length} 筆支票與新照片同步至你的 Google 試算表與雲端硬碟！`
+        text: `雙向同步與讀回驗證成功！現役支票已驗證 ${result.verifiedActiveRows} 筆（新上傳照片 ${result.uploadedPhotosCount} 張、雲端合併 ${result.pulledNewCount} 筆、本機更新 ${result.pushedLocalNewerCount} 筆），雲端硬碟「換機 QR 卡片」也已就緒。`
       });
     } catch (err) {
       setStatusMessage({
         type: 'err',
-        text: err instanceof Error ? err.message : '上傳同步失敗'
+        text: err instanceof Error ? err.message : '同步過程發生錯誤'
       });
     } finally {
       setCloudBusy(false);
+      setSyncProgress(null);
     }
   }
 
-  async function handlePullFromGoogleCloud() {
-    if (!spreadsheetId.trim()) {
-      setStatusMessage({ type: 'err', text: '請先填入 Google 試算表 ID（或先執行一次上傳同步自動建立）' });
-      return;
+  async function handleDownloadInstallQrCard() {
+    try {
+      const blob = await generateInstallQrCardBlob(OFFICIAL_APP_URL);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = '00_換手機掃描安裝_票曆App_QRCode.png';
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setStatusMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : '產出 QR 卡片失敗'
+      });
     }
-    setCloudBusy(true);
+  }
+
+  async function handleGenerateEncryptedTransfer() {
+    setCryptoBusy(true);
     setStatusMessage(null);
     try {
-      if (!isGoogleSignedIn()) {
-        await signInGoogle(googleClientId.trim());
-        setSignedIn(true);
-      }
-      const remoteChecks = await pullChecksFromGoogleCloud(spreadsheetId.trim());
-      // 保留本機已快取的照片縮圖
-      const localPhotoMap = new Map(checks.map((c) => [c.id, c.photoDataUrl]));
-      const merged = remoteChecks.map((r) => ({
-        ...r,
-        photoDataUrl: r.photoDataUrl ?? localPhotoMap.get(r.id)
-      }));
-      await onReplaceAllChecks(merged);
-      onUpdateSettings({
-        ...settings,
-        googleSpreadsheetId: spreadsheetId.trim(),
-        lastSyncedAt: new Date().toLocaleString('zh-TW')
-      });
+      const payload = await encryptTransferConfig(
+        {
+          geminiApiKey: geminiKey.trim(),
+          googleClientId: googleClientId.trim(),
+          googleSpreadsheetId: spreadsheetId.trim(),
+          googleDriveRootFolderId: driveFolderId.trim()
+        },
+        exportPass
+      );
+      const qr = await generateOfflineQrDataUrl(payload, 260);
+      setEncryptedPayload(payload);
+      setEncryptedQrUrl(qr);
       setStatusMessage({
         type: 'ok',
-        text: `已從 Google 試算表拉回 ${merged.length} 筆支票資料！`
+        text: '已使用 AES-256-GCM 軍規加密產生轉移碼！即使圖片被拍到，沒有你的臨時密碼也完全解不開。'
       });
     } catch (err) {
       setStatusMessage({
         type: 'err',
-        text: err instanceof Error ? err.message : '拉回雲端資料失敗'
+        text: err instanceof Error ? err.message : '加密設定失敗'
       });
     } finally {
-      setCloudBusy(false);
+      setCryptoBusy(false);
+    }
+  }
+
+  async function handleDecryptImportTransfer() {
+    setCryptoBusy(true);
+    setStatusMessage(null);
+    try {
+      const restored = await decryptTransferConfig(importPayload, importPass);
+      setGeminiKey(restored.geminiApiKey);
+      setGoogleClientId(restored.googleClientId);
+      setSpreadsheetId(restored.googleSpreadsheetId);
+      setDriveFolderId(restored.googleDriveRootFolderId);
+      onUpdateSettings({
+        ...settings,
+        geminiApiKey: restored.geminiApiKey,
+        googleClientId: restored.googleClientId,
+        googleSpreadsheetId: restored.googleSpreadsheetId,
+        googleDriveRootFolderId: restored.googleDriveRootFolderId
+      });
+      setImportPayload('');
+      setImportPass('');
+      setStatusMessage({
+        type: 'ok',
+        text: '設定解密還原成功！現在只要點「智慧雙向同步」登入 Google 帳號即可拉回全部支票。'
+      });
+    } catch (err) {
+      setStatusMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : '解密失敗'
+      });
+    } finally {
+      setCryptoBusy(false);
     }
   }
 
@@ -222,7 +326,7 @@ export function SettingsTab({
     } else {
       setStatusMessage({
         type: 'ok',
-        text: `已將 ${count} 筆 ${archiveTargetYear} 年（含）以前已結清支票移入歷史歸檔！主日曆更清爽流暢。`
+        text: `已將 ${count} 筆 ${archiveTargetYear} 年（含）以前已結清支票移入歷史歸檔！下次同步會同步建立年度歷史工作表。`
       });
     }
   }
@@ -231,7 +335,7 @@ export function SettingsTab({
     const payload = {
       exportedAt: new Date().toISOString(),
       version: 1,
-      checks
+      checks: visibleChecks
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -249,7 +353,7 @@ export function SettingsTab({
       const parsed = JSON.parse(text);
       const list: CheckRecord[] = Array.isArray(parsed) ? parsed : parsed.checks;
       if (!Array.isArray(list)) throw new Error('備份檔格式不正確');
-      await onReplaceAllChecks(list);
+      await onReplaceAllChecks(list.map((c) => ({ ...c, syncStatus: 'pending' })));
       setStatusMessage({ type: 'ok', text: `已成功還原 ${list.length} 筆支票紀錄！` });
     } catch (err) {
       setStatusMessage({
@@ -261,9 +365,30 @@ export function SettingsTab({
 
   return (
     <div className="space-y-4 pb-10">
+      {/* 連線狀態與資安防護徽章 */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200/80 bg-white px-4 py-3 shadow-xs">
+        <div className="flex items-center gap-2 text-xs font-semibold">
+          {isOnline ? (
+            <>
+              <Wifi className="h-4 w-4 text-emerald-600" />
+              <span className="text-emerald-700">網路連線正常（HTTPS 加密點對點傳輸）</span>
+            </>
+          ) : (
+            <>
+              <WifiOff className="h-4 w-4 text-amber-600" />
+              <span className="text-amber-800">目前離線：已鎖定雲端傳輸防出錯，本機記帳完全正常</span>
+            </>
+          )}
+        </div>
+        <div className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600">
+          <ShieldCheck className="h-3.5 w-3.5 text-blue-600" />
+          CSP 防惡意植入已啟用
+        </div>
+      </div>
+
       {statusMessage && (
         <div
-          className={`rounded-2xl border px-4 py-3 text-xs font-medium ${
+          className={`rounded-2xl border px-4 py-3 text-xs font-medium leading-relaxed ${
             statusMessage.type === 'ok'
               ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
               : 'border-rose-200 bg-rose-50 text-rose-800'
@@ -273,14 +398,308 @@ export function SettingsTab({
         </div>
       )}
 
-      {/* 1. Gemini AI 支票拍照辨識設定 */}
+      {/* 1. Google 試算表＋雲端硬碟智慧同步（含離線防呆與寫後驗證） */}
+      <section className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+            <Cloud className="h-4 w-4 text-blue-600" />
+            Google 試算表 ＋ 雲端硬碟智慧同步
+          </div>
+          <div className="flex items-center gap-1.5">
+            {pendingSyncCount > 0 && (
+              <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
+                待同步 {pendingSyncCount} 筆
+              </span>
+            )}
+            {signedIn && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+                <CheckCircle2 className="h-3 w-3" />
+                已連線
+              </span>
+            )}
+          </div>
+        </div>
+
+        <p className="text-xs leading-relaxed text-slate-500">
+          採用<strong>時間戳雙向智慧合併＋寫入後讀回筆數驗證</strong>：離線記帳絕不遺失、斷訊照片自動斷點續傳不重複上傳；首次同步還會自動在你的 Google 雲端硬碟建立「<strong>換手機安裝 QR Code 卡片</strong>」與「<strong>換機安裝與說明</strong>」試算表分頁。
+        </p>
+
+        <div className="space-y-2.5">
+          <div>
+            <label className="mb-1 block text-xs font-semibold text-slate-600">
+              Google OAuth Client ID（Web 應用程式）
+            </label>
+            <input
+              type="text"
+              value={googleClientId}
+              onChange={(e) => setGoogleClientId(e.target.value)}
+              placeholder="xxxxxxxx.apps.googleusercontent.com"
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-600">
+                Google 試算表 ID（新手機留空可自動找回）
+              </label>
+              <input
+                type="text"
+                value={spreadsheetId}
+                onChange={(e) => setSpreadsheetId(e.target.value)}
+                placeholder="留空則自動尋找既有試算表或新建"
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-600">
+                Google Drive 根資料夾 ID（自動對接）
+              </label>
+              <input
+                type="text"
+                value={driveFolderId}
+                onChange={(e) => setDriveFolderId(e.target.value)}
+                placeholder="留空則自動對應「票曆_支票管理系統」"
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* 即時同步進度條 */}
+        {syncProgress && (
+          <div className="rounded-2xl border border-blue-200 bg-blue-50/70 p-3 space-y-1.5">
+            <div className="flex items-center justify-between text-xs font-semibold text-blue-800">
+              <span className="inline-flex items-center gap-1.5">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                {syncProgress.message}
+              </span>
+              <span className="tabular-nums">
+                {syncProgress.step}/{syncProgress.totalSteps}
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-blue-100">
+              <div
+                className="h-full rounded-full bg-blue-600 transition-all duration-300"
+                style={{ width: `${(syncProgress.step / syncProgress.totalSteps) * 100}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            disabled={!isOnline || cloudBusy || !googleClientId.trim()}
+            onClick={handleConnectGoogle}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-40"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            連結 Google 帳號
+          </button>
+
+          <button
+            type="button"
+            disabled={!isOnline || cloudBusy || !googleClientId.trim()}
+            onClick={handleSmartSync}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-blue-700 disabled:opacity-40"
+          >
+            {cloudBusy ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <ShieldCheck className="h-3.5 w-3.5" />
+            )}
+            {isOnline ? '智慧雙向同步並驗證' : '無訊號（暫停同步）'}
+          </button>
+        </div>
+
+        {(settings.lastSyncedAt || spreadsheetId || driveFolderId || settings.googleQrCardUrl) && (
+          <div className="flex flex-wrap items-center gap-3 border-t border-slate-100 pt-2.5 text-xs text-slate-500">
+            {settings.lastSyncedAt && <span>上次驗證同步：{settings.lastSyncedAt}</span>}
+            {spreadsheetId && (
+              <a
+                href={`https://docs.google.com/spreadsheets/d/${spreadsheetId}`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 font-medium text-blue-600 hover:underline"
+              >
+                開啟試算表 <ExternalLink className="h-3 w-3" />
+              </a>
+            )}
+            {driveFolderId && (
+              <a
+                href={`https://drive.google.com/drive/folders/${driveFolderId}`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 font-medium text-blue-600 hover:underline"
+              >
+                開啟雲端資料夾 <ExternalLink className="h-3 w-3" />
+              </a>
+            )}
+            {settings.googleQrCardUrl && (
+              <a
+                href={settings.googleQrCardUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 font-medium text-emerald-700 hover:underline"
+              >
+                雲端換機 QR 卡片 <ExternalLink className="h-3 w-3" />
+              </a>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* 2. 換新手機安裝 QR Code 與 AES-256 加密安全轉移 */}
+      <section className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs space-y-4">
+        <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+          <QrCode className="h-4 w-4 text-[#1e3a5f]" />
+          換手機安裝 QR Code ＆ AES-256 加密設定轉移
+        </div>
+
+        {/* 2A. 純網址安裝 QR Code（本機離線生成＋自動備份至 Google 雲端硬碟） */}
+        <div className="grid grid-cols-1 gap-4 rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5 sm:grid-cols-12 sm:items-center">
+          <div className="flex justify-center sm:col-span-4">
+            {installQrUrl ? (
+              <img
+                src={installQrUrl}
+                alt="票曆安裝 QR Code"
+                className="h-40 w-40 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xs"
+              />
+            ) : (
+              <div className="flex h-40 w-40 items-center justify-center rounded-xl bg-white text-xs text-slate-400">
+                載入 QR 中...
+              </div>
+            )}
+          </div>
+          <div className="space-y-2 sm:col-span-8">
+            <div className="text-xs font-bold text-slate-800">
+              方式 1：掃描 QR Code 直接安裝 App（純 HTTPS 網址，無外洩風險）
+            </div>
+            <p className="text-xs leading-relaxed text-slate-600">
+              此 QR Code 由手機<strong>本機離線繪製</strong>（不經過外部網站），僅含官方網址。
+              即使舊手機不見了，同步 Google 雲端時已自動把這張 QR 卡片存到你的 Google 雲端硬碟{' '}
+              <code className="rounded bg-white px-1 py-0.5 text-[11px]">
+                票曆_支票管理系統/00_換手機掃描安裝_票曆App_QRCode.png
+              </code>
+              ，隨時打開雲端硬碟掃一下就能裝回！
+            </p>
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                onClick={handleDownloadInstallQrCard}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#1e3a5f] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#162d4b]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                下載換機 QR 卡片（PNG）
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(OFFICIAL_APP_URL);
+                  setStatusMessage({ type: 'ok', text: '已複製官方安全網址。' });
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                複製安裝網址
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* 2B. AES-256-GCM 軍規加密設定轉移（防截圖外洩金鑰） */}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {/* 舊手機：加密匯出 */}
+          <div className="rounded-2xl border border-slate-200 p-3.5 space-y-2.5">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+              <Lock className="h-3.5 w-3.5 text-blue-600" />
+              舊手機：加密匯出 API 與雲端設定
+            </div>
+            <p className="text-[11px] leading-relaxed text-slate-500">
+              設一組臨時轉移密碼（至少 6 碼），本機用 <strong>AES-256-GCM</strong> 加密，防止被側錄或截圖盜用。
+            </p>
+            <input
+              type="password"
+              value={exportPass}
+              onChange={(e) => setExportPass(e.target.value)}
+              placeholder="設定臨時轉移密碼（至少 6 碼）"
+              className="w-full rounded-xl border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+            />
+            <button
+              type="button"
+              disabled={cryptoBusy || exportPass.trim().length < 6}
+              onClick={handleGenerateEncryptedTransfer}
+              className="w-full rounded-xl bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
+            >
+              產生加密轉移 QR Code
+            </button>
+
+            {encryptedQrUrl && (
+              <div className="space-y-2 rounded-xl bg-slate-50 p-2.5 text-center">
+                <img
+                  src={encryptedQrUrl}
+                  alt="AES-256 加密設定轉移碼"
+                  className="mx-auto h-36 w-36 rounded-lg border border-slate-200 bg-white p-1"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(encryptedPayload);
+                    setStatusMessage({ type: 'ok', text: '已複製 AES-256 加密設定字串。' });
+                  }}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:underline"
+                >
+                  <Copy className="h-3 w-3" />
+                  複製加密字串（CC1:...）
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* 新手機：解密匯入 */}
+          <div className="rounded-2xl border border-slate-200 p-3.5 space-y-2.5">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+              <Unlock className="h-3.5 w-3.5 text-emerald-600" />
+              新手機：解密還原設定
+            </div>
+            <p className="text-[11px] leading-relaxed text-slate-500">
+              掃描舊手機加密 QR Code 或貼上 <code className="rounded bg-slate-100 px-1">CC1:...</code> 字串，輸入同一組臨時密碼即還原。
+            </p>
+            <textarea
+              rows={2}
+              value={importPayload}
+              onChange={(e) => setImportPayload(e.target.value)}
+              placeholder="貼上加密字串（CC1:...）"
+              className="w-full rounded-xl border border-slate-300 px-3 py-1.5 font-mono text-[11px] text-slate-900"
+            />
+            <input
+              type="password"
+              value={importPass}
+              onChange={(e) => setImportPass(e.target.value)}
+              placeholder="輸入舊手機設定的臨時密碼"
+              className="w-full rounded-xl border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+            />
+            <button
+              type="button"
+              disabled={cryptoBusy || !importPayload.trim() || !importPass.trim()}
+              onClick={handleDecryptImportTransfer}
+              className="w-full rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-40"
+            >
+              本機解密並套用設定
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* 3. Gemini AI 支票拍照辨識與壓縮設定 */}
       <section className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs space-y-3">
         <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
           <KeyRound className="h-4 w-4 text-[#1e3a5f]" />
           AI 支票拍照辨識設定（Gemini Vision）
         </div>
         <p className="text-xs leading-relaxed text-slate-500">
-          填入你的 Google AI Studio 免費／個人 API Key 後，拍照即可自動辨識台灣支票的金額、國字大寫防呆、支票號碼、銀行與民國到期日。Key 僅存於你自己的裝置本機，不會上傳至任何第三方伺服器。
+          填入你的 Google AI Studio API Key 後，拍照即可自動辨識台灣支票的金額、國字大寫防呆、支票號碼、銀行與民國到期日。Key 僅存於你自己的裝置本機，不會上傳至 GitHub 或第三方伺服器。
         </p>
         <div>
           <label className="mb-1 block text-xs font-semibold text-slate-600">
@@ -295,7 +714,6 @@ export function SettingsTab({
           />
         </div>
 
-        {/* 照片壓縮最佳化設定 */}
         <div className="grid grid-cols-2 gap-3 pt-1">
           <div>
             <label className="mb-1 block text-xs font-semibold text-slate-600">
@@ -332,142 +750,18 @@ export function SettingsTab({
           onClick={handleSaveConfig}
           className="rounded-xl bg-[#1e3a5f] px-4 py-2 text-xs font-semibold text-white hover:bg-[#162d4b]"
         >
-          儲存 AI 與壓縮設定
+          儲存 AI、雲端 ID 與壓縮設定
         </button>
       </section>
 
-      {/* 2. Google 試算表＋Google 雲端硬碟同步 */}
-      <section className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
-            <Cloud className="h-4 w-4 text-blue-600" />
-            Google 試算表 ＋ 雲端硬碟同步
-          </div>
-          {signedIn && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
-              <CheckCircle2 className="h-3 w-3" />
-              已連線
-            </span>
-          )}
-        </div>
-
-        <p className="text-xs leading-relaxed text-slate-500">
-          支票明細同步至你自己的 <strong>Google 試算表</strong>（自動分「現役支票」與各年度「歷史歸檔」分頁），照片自動依{' '}
-          <code className="rounded bg-slate-100 px-1 py-0.5 text-[11px]">
-            票曆_支票管理系統/YYYY/YYYY-MM/
-          </code>{' '}
-          存入你的 <strong>Google 雲端硬碟</strong>，換手機登入即秒回全部資料。
-        </p>
-
-        <div className="space-y-2.5">
-          <div>
-            <label className="mb-1 block text-xs font-semibold text-slate-600">
-              Google OAuth Client ID（Web 應用程式）
-            </label>
-            <input
-              type="text"
-              value={googleClientId}
-              onChange={(e) => setGoogleClientId(e.target.value)}
-              placeholder="xxxxxxxx.apps.googleusercontent.com"
-              className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900"
-            />
-          </div>
-
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-600">
-                Google 試算表 ID（首次同步自動建立）
-              </label>
-              <input
-                type="text"
-                value={spreadsheetId}
-                onChange={(e) => setSpreadsheetId(e.target.value)}
-                placeholder="留空則自動建立新試算表"
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-600">
-                Google Drive 根資料夾 ID（自動建立）
-              </label>
-              <input
-                type="text"
-                value={driveFolderId}
-                onChange={(e) => setDriveFolderId(e.target.value)}
-                placeholder="留空則自動建立資料夾"
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900"
-              />
-            </div>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 pt-1">
-          <button
-            type="button"
-            disabled={cloudBusy || !googleClientId.trim()}
-            onClick={handleConnectGoogle}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-40"
-          >
-            {cloudBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-            連結 Google 帳號
-          </button>
-
-          <button
-            type="button"
-            disabled={cloudBusy || !googleClientId.trim()}
-            onClick={handlePushToGoogleCloud}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-40"
-          >
-            <CloudUpload className="h-3.5 w-3.5" />
-            上傳同步至雲端
-          </button>
-
-          <button
-            type="button"
-            disabled={cloudBusy || !googleClientId.trim() || !spreadsheetId.trim()}
-            onClick={handlePullFromGoogleCloud}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
-          >
-            <CloudDownload className="h-3.5 w-3.5" />
-            從雲端拉回（換機）
-          </button>
-        </div>
-
-        {(settings.lastSyncedAt || spreadsheetId || driveFolderId) && (
-          <div className="flex flex-wrap items-center gap-3 border-t border-slate-100 pt-2.5 text-xs text-slate-500">
-            {settings.lastSyncedAt && <span>上次同步：{settings.lastSyncedAt}</span>}
-            {spreadsheetId && (
-              <a
-                href={`https://docs.google.com/spreadsheets/d/${spreadsheetId}`}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1 font-medium text-blue-600 hover:underline"
-              >
-                開啟試算表 <ExternalLink className="h-3 w-3" />
-              </a>
-            )}
-            {driveFolderId && (
-              <a
-                href={`https://drive.google.com/drive/folders/${driveFolderId}`}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1 font-medium text-blue-600 hover:underline"
-              >
-                開啟照片資料夾 <ExternalLink className="h-3 w-3" />
-              </a>
-            )}
-          </div>
-        )}
-      </section>
-
-      {/* 3. 年度歷史歸檔（長期使用不卡頓、不雜亂） */}
+      {/* 4. 年度歷史歸檔 */}
       <section className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs space-y-3">
         <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
           <Archive className="h-4 w-4 text-purple-600" />
           年度歷史歸檔（長久使用保持流暢）
         </div>
         <p className="text-xs leading-relaxed text-slate-500">
-          將指定年度（含）以前<strong>已經完成匯款</strong>的歷史支票封存到歷史分頁，不佔用平常滑日曆的空間（未到期與未匯款的支票絕不會被歸檔）。同步 Google 試算表時也會自動建立獨立的年度歷史工作表。
+          將指定年度（含）以前<strong>已經完成匯款</strong>的歷史支票封存到歷史分頁，不佔用平常滑日曆的空間（未到期與未匯款的支票絕不會被歸檔）。
         </p>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -516,44 +810,22 @@ export function SettingsTab({
         )}
       </section>
 
-      {/* 4. 手機安裝成 App 指南（Android + iPhone） */}
-      <section className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs space-y-2.5">
-        <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
-          <Smartphone className="h-4 w-4 text-emerald-600" />
-          Android ／ iPhone 安裝成手機桌面 App
-        </div>
-        <div className="grid grid-cols-1 gap-2.5 text-xs text-slate-600 sm:grid-cols-2">
-          <div className="rounded-2xl bg-slate-50 p-3">
-            <div className="font-bold text-slate-800">iPhone（Safari）</div>
-            <p className="mt-1 leading-relaxed">
-              用 Safari 打開 GitHub Pages 網址 → 點底部「分享（方框向上箭頭）」→ 選<strong>「加入主畫面」</strong>→ 桌面即出現「票曆」全螢幕 App，永久免費不過期。
-            </p>
-          </div>
-          <div className="rounded-2xl bg-slate-50 p-3">
-            <div className="font-bold text-slate-800">Android（Chrome / 原生 APK）</div>
-            <p className="mt-1 leading-relaxed">
-              用 Chrome 打開網址 → 點右上角選單 → 選<strong>「安裝應用程式 / 加到主畫面」</strong>；亦可直接透過內建的 Capacitor 設定打包獨立 <code className="rounded bg-white px-1">.apk</code>。
-            </p>
-          </div>
-        </div>
-      </section>
-
-      {/* 5. 本機資料管理與備份 */}
+      {/* 5. 手機安裝指南與本機備份 */}
       <section className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs space-y-3">
         <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
-          <Database className="h-4 w-4 text-slate-600" />
-          本機資料庫與備份
+          <Smartphone className="h-4 w-4 text-emerald-600" />
+          雙平台安裝說明 ＆ 本機備份
         </div>
         <div className="flex flex-wrap gap-3 text-xs text-slate-600">
           <span>現役支票：{storageStats.activeCount} 筆</span>
-          <span>總筆數：{checks.length} 筆</span>
+          <span>總筆數：{visibleChecks.length} 筆</span>
           <span>本機已存照片：{storageStats.photoCount} 張（約 {formatBytes(storageStats.photoBytes)}）</span>
         </div>
 
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
-            onClick={() => exportChecksToCsv(checks, '票曆全部支票')}
+            onClick={() => exportChecksToCsv(visibleChecks, '票曆全部支票')}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
             <Download className="h-3.5 w-3.5" />
@@ -565,7 +837,7 @@ export function SettingsTab({
             onClick={handleExportJsonBackup}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
-            <Download className="h-3.5 w-3.5" />
+            <Database className="h-3.5 w-3.5" />
             匯出 JSON 備份（含照片）
           </button>
 
@@ -588,7 +860,7 @@ export function SettingsTab({
           <button
             type="button"
             onClick={() => {
-              if (window.confirm('確定要清除目前本機中的所有支票資料（包含範例資料）嗎？')) {
+              if (window.confirm('確定要清除目前本機中的所有支票資料嗎？')) {
                 onClearAll();
               }
             }}

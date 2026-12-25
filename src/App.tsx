@@ -3,8 +3,10 @@ import {
   BarChart3,
   Calendar,
   Camera,
+  CloudUpload,
   Settings,
-  Wallet
+  Wallet,
+  WifiOff
 } from 'lucide-react';
 import type { ActiveTab, AppSettings, CheckRecord } from './types';
 import {
@@ -17,6 +19,7 @@ import {
   saveSettings
 } from './services/storage';
 import { getTodayISO } from './utils/format';
+import { isDeviceOnline } from './services/syncEngine';
 import { CalendarTab } from './components/CalendarTab';
 import { BatchRemitTab } from './components/BatchRemitTab';
 import { StatsTab } from './components/StatsTab';
@@ -30,6 +33,7 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [selectedDate, setSelectedDate] = useState<string>(() => getTodayISO());
   const [loading, setLoading] = useState<boolean>(true);
+  const [isOnline, setIsOnline] = useState<boolean>(() => isDeviceOnline());
 
   // 新增／編輯表單狀態
   const [formOpen, setFormOpen] = useState<boolean>(false);
@@ -45,10 +49,41 @@ export default function App() {
       .finally(() => setLoading(false));
   }, []);
 
-  // 計算待匯款應付張數（低調顯示於甲存分頁，不用干擾性紅點警告）
-  const pendingPayableCount = useMemo(
-    () => checks.filter((c) => !c.archivedYear && c.type === 'payable' && !c.isRemitted).length,
+  // 即時監聽網路訊號有／無切換（防呆狀態感知）
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  // 排除軟刪除紀錄供畫面呈現（軟刪除紀錄保留至下次連線同步清除雲端）
+  const visibleChecks = useMemo(
+    () => checks.filter((c) => !c.deletedAt),
     [checks]
+  );
+
+  // 計算尚未同步到雲端的變更筆數（含未上傳照片、新建／修改、軟刪除）
+  const pendingSyncCount = useMemo(
+    () =>
+      checks.filter(
+        (c) =>
+          c.syncStatus === 'pending' ||
+          Boolean(c.deletedAt) ||
+          Boolean(c.photoDataUrl && !c.driveFileId)
+      ).length,
+    [checks]
+  );
+
+  // 計算待匯款應付張數（低調顯示於甲存分頁，不做干擾紅點）
+  const pendingPayableCount = useMemo(
+    () =>
+      visibleChecks.filter((c) => !c.archivedYear && c.type === 'payable' && !c.isRemitted).length,
+    [visibleChecks]
   );
 
   function handleUpdateSettings(next: AppSettings) {
@@ -57,15 +92,23 @@ export default function App() {
   }
 
   async function handleSaveCheck(record: CheckRecord) {
-    await saveCheck(record);
+    const stamped: CheckRecord = { ...record, syncStatus: 'pending' };
+    await saveCheck(stamped);
     setChecks((prev) => {
-      const exists = prev.some((c) => c.id === record.id);
-      const next = exists ? prev.map((c) => (c.id === record.id ? record : c)) : [...prev, record];
+      const exists = prev.some((c) => c.id === stamped.id);
+      const next = exists
+        ? prev.map((c) => (c.id === stamped.id ? stamped : c))
+        : [...prev, stamped];
       return next.sort((a, b) => a.dueDate.localeCompare(b.dueDate));
     });
-    setSelectedDate(record.dueDate);
+    setSelectedDate(stamped.dueDate);
     setFormOpen(false);
     setEditingCheck(null);
+  }
+
+  async function handleCheckpointCheck(updated: CheckRecord) {
+    await saveCheck(updated);
+    setChecks((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
   }
 
   async function handleToggleRemitted(check: CheckRecord) {
@@ -74,6 +117,7 @@ export default function App() {
       ...check,
       isRemitted: nextRemitted,
       remittedDate: nextRemitted ? getTodayISO() : undefined,
+      syncStatus: 'pending',
       updatedAt: new Date().toISOString()
     };
     await saveCheck(updated);
@@ -92,6 +136,7 @@ export default function App() {
         isRemitted: true,
         remittedDate,
         remitBatchNote: batchNote || c.remitBatchNote,
+        syncStatus: 'pending',
         updatedAt: now
       };
       updatedList.push(updated);
@@ -107,8 +152,22 @@ export default function App() {
       `確定要刪除這張支票嗎？\n${check.bankName}｜票號 ${check.checkNumber || '無'}｜$${check.amount.toLocaleString('zh-TW')}`
     );
     if (!ok) return;
-    await deleteCheck(check.id);
-    setChecks((prev) => prev.filter((c) => c.id !== check.id));
+
+    // 若已連結雲端且此筆曾同步過，改為「軟刪除」以防離線刪掉後同步又被拉回
+    if (settings.googleSpreadsheetId && check.syncStatus === 'synced') {
+      const now = new Date().toISOString();
+      const tombstone: CheckRecord = {
+        ...check,
+        deletedAt: now,
+        updatedAt: now,
+        syncStatus: 'pending'
+      };
+      await saveCheck(tombstone);
+      setChecks((prev) => prev.map((c) => (c.id === check.id ? tombstone : c)));
+    } else {
+      await deleteCheck(check.id);
+      setChecks((prev) => prev.filter((c) => c.id !== check.id));
+    }
   }
 
   async function handleReplaceAllChecks(next: CheckRecord[]) {
@@ -122,10 +181,11 @@ export default function App() {
     const toUpdate: CheckRecord[] = [];
     const next = checks.map((c) => {
       const checkYear = Number(c.dueDate.slice(0, 4));
-      if (!c.archivedYear && c.isRemitted && checkYear <= targetYear) {
+      if (!c.deletedAt && !c.archivedYear && c.isRemitted && checkYear <= targetYear) {
         const updated: CheckRecord = {
           ...c,
           archivedYear: checkYear,
+          syncStatus: 'pending',
           updatedAt: now
         };
         toUpdate.push(updated);
@@ -148,6 +208,7 @@ export default function App() {
         const updated: CheckRecord = {
           ...c,
           archivedYear: undefined,
+          syncStatus: 'pending',
           updatedAt: now
         };
         toUpdate.push(updated);
@@ -231,6 +292,33 @@ export default function App() {
             <span>拍照匯入</span>
           </button>
         </div>
+
+        {/* 離線／待同步狀態防呆提示條（低干擾、一目了然） */}
+        {!isOnline ? (
+          <div className="border-t border-white/10 bg-amber-600/95 px-4 py-1.5 text-center text-xs font-medium text-white">
+            <span className="inline-flex items-center gap-1.5">
+              <WifiOff className="h-3.5 w-3.5" />
+              離線模式（無網路訊號）：照常可拍照、記帳、查日曆
+              {pendingSyncCount > 0 ? `｜待恢復訊號後同步 ${pendingSyncCount} 筆` : ''}
+            </span>
+          </div>
+        ) : pendingSyncCount > 0 && settings.googleClientId && activeTab !== 'settings' ? (
+          <div className="border-t border-white/10 bg-blue-700/90 px-4 py-1.5">
+            <div className="mx-auto flex max-w-5xl items-center justify-between text-xs text-blue-50">
+              <span className="inline-flex items-center gap-1.5">
+                <CloudUpload className="h-3.5 w-3.5" />
+                本機有 {pendingSyncCount} 筆變更尚未同步至 Google 雲端
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveTab('settings')}
+                className="rounded-lg bg-white/15 px-2.5 py-0.5 font-semibold text-white hover:bg-white/25"
+              >
+                前往同步
+              </button>
+            </div>
+          </div>
+        ) : null}
       </header>
 
       {/* 主要內容區 */}
@@ -241,7 +329,7 @@ export default function App() {
           <>
             {activeTab === 'calendar' && (
               <CalendarTab
-                checks={checks}
+                checks={visibleChecks}
                 selectedDate={selectedDate}
                 onSelectDate={setSelectedDate}
                 onAddCheckForDate={(dateISO) => openNewCheckModal(dateISO)}
@@ -254,7 +342,7 @@ export default function App() {
 
             {activeTab === 'remit' && (
               <BatchRemitTab
-                checks={checks}
+                checks={visibleChecks}
                 onBatchRemit={handleBatchRemit}
                 onToggleRemitted={handleToggleRemitted}
                 onEditCheck={openEditCheckModal}
@@ -265,7 +353,7 @@ export default function App() {
 
             {activeTab === 'stats' && (
               <StatsTab
-                checks={checks}
+                checks={visibleChecks}
                 onToggleRemitted={handleToggleRemitted}
                 onEditCheck={openEditCheckModal}
                 onDeleteCheck={handleDeleteCheck}
@@ -277,7 +365,10 @@ export default function App() {
               <SettingsTab
                 checks={checks}
                 settings={settings}
+                isOnline={isOnline}
+                pendingSyncCount={pendingSyncCount}
                 onUpdateSettings={handleUpdateSettings}
+                onCheckpointCheck={handleCheckpointCheck}
                 onReplaceAllChecks={handleReplaceAllChecks}
                 onArchiveYear={handleArchiveYear}
                 onUnarchiveYear={handleUnarchiveYear}
@@ -354,7 +445,8 @@ export default function App() {
         <CheckFormModal
           initialRecord={editingCheck}
           defaultDate={formDefaultDate}
-          existingChecks={checks}
+          isOnline={isOnline}
+          existingChecks={visibleChecks}
           settings={settings}
           onSave={handleSaveCheck}
           onClose={() => {

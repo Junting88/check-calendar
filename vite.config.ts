@@ -1,7 +1,38 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { VitePWA } from 'vite-plugin-pwa';
+
+/**
+ * 僅在正式版建置注入嚴格 Content-Security-Policy (CSP)：
+ * - 封鎖任何不明第三方腳本注入
+ * - 限制所有網路傳輸僅能連向 Google 官方 API（防資料被惡意外傳）
+ */
+function injectStrictProductionCsp(): Plugin {
+  const csp = [
+    "default-src 'self'",
+    "script-src 'self' https://accounts.google.com/gsi/client",
+    "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style",
+    "img-src 'self' data: blob: https://lh3.googleusercontent.com",
+    "font-src 'self' data:",
+    "connect-src 'self' https://generativelanguage.googleapis.com https://sheets.googleapis.com https://www.googleapis.com https://oauth2.googleapis.com https://accounts.google.com",
+    "frame-src https://accounts.google.com",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'"
+  ].join('; ');
+
+  return {
+    name: 'inject-strict-production-csp',
+    apply: 'build',
+    transformIndexHtml(html) {
+      return html.replace(
+        '<meta charset="UTF-8" />',
+        `<meta charset="UTF-8" />\n    <meta http-equiv="Content-Security-Policy" content="${csp}" />`
+      );
+    }
+  };
+}
 
 export default defineConfig(({ mode }) => {
   const base = mode === 'production' ? '/check-calendar/' : '/';
@@ -11,6 +42,7 @@ export default defineConfig(({ mode }) => {
     plugins: [
       react(),
       tailwindcss(),
+      injectStrictProductionCsp(),
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg'],

@@ -51,9 +51,22 @@ export function findBankByCode(code?: string): TaiwanBank | undefined {
 export function findBankByName(name?: string): TaiwanBank | undefined {
   if (!name) return undefined;
   const normalized = name.replace(/台/g, '臺').trim();
-  return TAIWAN_BANKS.find(
-    (b) =>
-      b.name.replace(/台/g, '臺').includes(normalized) ||
-      normalized.includes(b.shortName.replace(/台/g, '臺'))
-  );
+  const baseInput = normalized
+    .split(/[\s(（]/)[0]
+    .replace(/(國際商業銀行|商業儲蓄銀行|中小企業銀行|商業銀行|銀行)$/g, '');
+
+  return TAIWAN_BANKS.find((b) => {
+    const normName = b.name.replace(/台/g, '臺');
+    const normShort = b.shortName.replace(/台/g, '臺');
+    const baseBank = normName.replace(
+      /(國際商業銀行|商業儲蓄銀行|中小企業銀行|商業銀行|銀行)$/g,
+      ''
+    );
+
+    return (
+      normName.includes(normalized) ||
+      normalized.includes(normShort) ||
+      (baseInput.length >= 2 && (normName.includes(baseInput) || baseInput.includes(baseBank)))
+    );
+  });
 }
