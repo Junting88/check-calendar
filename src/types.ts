@@ -1,0 +1,48 @@
+export type CheckType = 'receivable' | 'payable'; // receivable: 應收票據, payable: 應付票據
+
+export interface CheckRecord {
+  id: string;
+  type: CheckType;
+  amount: number;
+  checkNumber: string; // 支票號碼
+  bankCode?: string; // 3碼銀行代碼，例如 004, 822
+  bankName: string; // 銀行名稱（含分行可填）
+  payee: string; // 收款人 / 往來對象
+  dueDate: string; // 到票日期 YYYY-MM-DD（西元）
+  isRemitted: boolean; // 已匯款 / 已入帳
+  remittedDate?: string; // 實際匯款或入帳日期 YYYY-MM-DD
+  remitBatchNote?: string; // 匯款備註（例如批次轉入甲存備註）
+  note?: string; // 一般備註
+  photoDataUrl?: string; // 本機預覽或壓縮後 Base64 Data URL
+  driveFileId?: string; // Google Drive 檔案 ID
+  driveFileUrl?: string; // Google Drive 檢視連結
+  archivedYear?: number; // 若已年度歸檔，標記歸檔年份（例如 2025）
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AppSettings {
+  geminiApiKey: string;
+  googleClientId: string;
+  googleSpreadsheetId: string;
+  googleDriveRootFolderId: string;
+  photoMaxWidth: number; // 預設 1600
+  photoQuality: number; // 預設 0.78
+  lastSyncedAt?: string;
+  googleUserEmail?: string;
+}
+
+export interface OcrResult {
+  amount?: number;
+  amountChinese?: string; // 國字大寫金額（用於交叉防呆比對）
+  amountMismatchWarning?: string;
+  checkNumber?: string;
+  bankCode?: string;
+  bankName?: string;
+  payee?: string;
+  dueDate?: string; // YYYY-MM-DD
+  rawRocDate?: string; // 原始辨識到的民國日期，方便核對
+  confidenceNote?: string;
+}
+
+export type ActiveTab = 'calendar' | 'remit' | 'stats' | 'settings';

@@ -1,0 +1,164 @@
+export function formatCurrency(amount: number): string {
+  return new Intl.NumberFormat('zh-TW', {
+    style: 'currency',
+    currency: 'TWD',
+    maximumFractionDigits: 0
+  }).format(amount);
+}
+
+export function formatShortAmount(amount: number): string {
+  if (amount >= 100000000) {
+    return `${(amount / 100000000).toFixed(1).replace(/\.0$/, '')}億`;
+  }
+  if (amount >= 10000) {
+    const wan = amount / 10000;
+    return `${wan >= 100 ? Math.round(wan) : Number(wan.toFixed(1))}萬`;
+  }
+  return amount.toLocaleString('zh-TW');
+}
+
+export function getTodayISO(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function toRocYear(year: number): number {
+  return year - 1911;
+}
+
+export function formatRocDate(isoDate: string): string {
+  if (!isoDate || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return isoDate;
+  const [y, m, d] = isoDate.split('-').map(Number);
+  return `民國 ${y - 1911}/${String(m).padStart(2, '0')}/${String(d).padStart(2, '0')}`;
+}
+
+/**
+ * 將民國日期字串（例如 "115/12/31"、"115年12月31日"）轉換為西元 YYYY-MM-DD
+ */
+export function parseRocToIsoDate(input: string): string | null {
+  const trimmed = input.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+
+  const match = trimmed.match(/(\d{2,4})\D+(\d{1,2})\D+(\d{1,2})/);
+  if (!match) return null;
+  let year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+
+  if (year < 1911) {
+    year += 1911;
+  }
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+/**
+ * 解析中文大寫金額（例如 "壹拾伍萬捌仟元整"）供防呆比對
+ */
+export function parseChineseAmount(text?: string): number | null {
+  if (!text) return null;
+  const cleaned = text.replace(/[新台幣NT$元圓整正\s,，]/g, '');
+  if (!cleaned) return null;
+
+  const digitMap: Record<string, number> = {
+    零: 0, 〇: 0,
+    壹: 1, 一: 1,
+    貳: 2, 贰: 2, 二: 2, 兩: 2,
+    參: 3, 叁: 3, 三: 3,
+    肆: 4, 四: 4,
+    伍: 5, 五: 5,
+    陸: 6, 陆: 6, 六: 6,
+    柒: 7, 七: 7,
+    捌: 8, 八: 8,
+    玖: 9, 九: 9
+  };
+  const unitMap: Record<string, number> = {
+    拾: 10, 十: 10,
+    佰: 100, 百: 100,
+    仟: 1000, 千: 1000
+  };
+  const bigUnitMap: Record<string, number> = {
+    萬: 10000, 万: 10000,
+    億: 100000000, 亿: 100000000
+  };
+
+  let total = 0;
+  let section = 0;
+  let currentDigit = 0;
+  let matchedAny = false;
+
+  for (const ch of cleaned) {
+    if (ch in digitMap) {
+      currentDigit = digitMap[ch];
+      matchedAny = true;
+    } else if (ch in unitMap) {
+      matchedAny = true;
+      const val = currentDigit === 0 && section === 0 ? 1 : currentDigit;
+      section += val * unitMap[ch];
+      currentDigit = 0;
+    } else if (ch in bigUnitMap) {
+      matchedAny = true;
+      section += currentDigit;
+      if (section === 0) section = 1;
+      total += section * bigUnitMap[ch];
+      section = 0;
+      currentDigit = 0;
+    }
+  }
+  total += section + currentDigit;
+  return matchedAny && total > 0 ? total : null;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function getMonthDaysGrid(year: number, monthIndex: number): Array<{ dateISO: string; inCurrentMonth: boolean; day: number }> {
+  const firstDayOfMonth = new Date(year, monthIndex, 1);
+  const startWeekday = firstDayOfMonth.getDay(); // 0 = Sunday
+  const daysInMonth = new Date(year, monthIndex + 1, 0).getDate();
+  const prevMonthDays = new Date(year, monthIndex, 0).getDate();
+
+  const cells: Array<{ dateISO: string; inCurrentMonth: boolean; day: number }> = [];
+
+  // 前月補位
+  for (let i = startWeekday - 1; i >= 0; i--) {
+    const d = prevMonthDays - i;
+    const prevDate = new Date(year, monthIndex - 1, d);
+    cells.push({
+      dateISO: `${prevDate.getFullYear()}-${String(prevDate.getMonth() + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
+      inCurrentMonth: false,
+      day: d
+    });
+  }
+
+  // 本月日期
+  for (let d = 1; d <= daysInMonth; d++) {
+    cells.push({
+      dateISO: `${year}-${String(monthIndex + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
+      inCurrentMonth: true,
+      day: d
+    });
+  }
+
+  // 下月補位（湊滿 35 或 42 格）
+  const totalCells = cells.length <= 35 ? 35 : 42;
+  let nextDay = 1;
+  while (cells.length < totalCells) {
+    const nextDate = new Date(year, monthIndex + 1, nextDay);
+    cells.push({
+      dateISO: `${nextDate.getFullYear()}-${String(nextDate.getMonth() + 1).padStart(2, '0')}-${String(nextDay).padStart(2, '0')}`,
+      inCurrentMonth: false,
+      day: nextDay
+    });
+    nextDay++;
+  }
+
+  return cells;
+}
