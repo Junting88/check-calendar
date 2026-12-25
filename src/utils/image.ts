@@ -89,3 +89,27 @@ export function dataUrlToBlob(dataUrl: string): Blob {
   }
   return new Blob([bytes], { type: mime });
 }
+
+/**
+ * 將支票照片順時針旋轉 90 度（方便直拍支票時一鍵轉正核對與存檔）
+ */
+export async function rotateDataUrl90(dataUrl: string, quality = 0.82): Promise<string> {
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error('無法旋轉圖片'));
+    image.src = dataUrl;
+  });
+
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalHeight;
+  canvas.height = img.naturalWidth;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('瀏覽器不支援畫布旋轉');
+
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate(Math.PI / 2);
+  ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
+
+  return canvas.toDataURL('image/jpeg', quality);
+}

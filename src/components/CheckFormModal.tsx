@@ -5,13 +5,14 @@ import {
   Check,
   ImagePlus,
   Loader2,
+  RotateCw,
   Sparkles,
   WifiOff,
   X
 } from 'lucide-react';
 import type { AppSettings, CheckRecord, CheckType, OcrResult } from '../types';
 import { TAIWAN_BANKS, findBankByCode } from '../data/taiwanBanks';
-import { compressCheckPhoto } from '../utils/image';
+import { compressCheckPhoto, rotateDataUrl90 } from '../utils/image';
 import { formatBytes, formatRocDate, getTodayISO, parseRocToIsoDate } from '../utils/format';
 import { recognizeCheckWithGemini, simulateCheckOcr } from '../services/geminiOcr';
 import { formatNetworkError, isDeviceOnline } from '../services/syncEngine';
@@ -300,6 +301,18 @@ export function CheckFormModal({
                   >
                     <ImagePlus className="h-3.5 w-3.5" />
                     更換相簿照片
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!photoDataUrl) return;
+                      const rotated = await rotateDataUrl90(photoDataUrl, settings.photoQuality || 0.8);
+                      setPhotoDataUrl(rotated);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    <RotateCw className="h-3.5 w-3.5" />
+                    旋轉 90°
                   </button>
                   {settings.geminiApiKey.trim() ? (
                     <button
