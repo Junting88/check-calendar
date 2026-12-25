@@ -1,5 +1,14 @@
-import { useMemo, useState } from 'react';
-import { ChevronLeft, ChevronRight, Plus, Calendar as CalendarIcon, ArrowDownLeft, ArrowUpRight } from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
+import {
+  ArrowDownLeft,
+  ArrowUpRight,
+  Calendar as CalendarIcon,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Plus,
+  X
+} from 'lucide-react';
 import type { CheckRecord } from '../types';
 import {
   formatCurrency,
@@ -23,6 +32,7 @@ interface CalendarTabProps {
 }
 
 const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
+const MONTHS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 
 export function CalendarTab({
   checks,
@@ -38,8 +48,16 @@ export function CalendarTab({
   const initialParts = selectedDate.split('-').map(Number);
   const [viewYear, setViewYear] = useState<number>(initialParts[0] || new Date().getFullYear());
   const [viewMonthIndex, setViewMonthIndex] = useState<number>(
-    (initialParts[1] ? initialParts[1] - 1 : new Date().getMonth())
+    initialParts[1] ? initialParts[1] - 1 : new Date().getMonth()
   );
+
+  // 年／月快速跳轉面板開關與暫選年份
+  const [pickerOpen, setPickerOpen] = useState<boolean>(false);
+  const [pickerYear, setPickerYear] = useState<number>(viewYear);
+
+  // 觸控左右滑動換月狀態
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const [swipeFeedback, setSwipeFeedback] = useState<'left' | 'right' | null>(null);
 
   // 只看未歸檔的現役支票（歷史歸檔可在設定或統計中查閱）
   const activeChecks = useMemo(() => checks.filter((c) => !c.archivedYear), [checks]);
@@ -65,7 +83,33 @@ export function CalendarTab({
     return { recTotal, recCount, payTotal, payCount };
   }, [activeChecks, todayISO]);
 
-  // 當月小計（方便滑動月份時直接看該月總況）
+  // 每個年月的支票張數統計（供年／月快選器顯示哪幾個月有票！）
+  const countByYearMonth = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const c of activeChecks) {
+      const ym = c.dueDate.slice(0, 7); // YYYY-MM
+      map.set(ym, (map.get(ym) ?? 0) + 1);
+    }
+    return map;
+  }, [activeChecks]);
+
+  // 可快速點選的年份範圍（目前年份前後 5 年，加上所有現有支票涵蓋年份）
+  const quickYears = useMemo(() => {
+    const currentYear = new Date().getFullYear();
+    const set = new Set<number>();
+    for (let y = currentYear - 5; y <= currentYear + 5; y++) {
+      set.add(y);
+    }
+    for (const c of activeChecks) {
+      const y = Number(c.dueDate.slice(0, 4));
+      if (y >= 1990 && y <= 2100) set.add(y);
+    }
+    set.add(viewYear);
+    set.add(pickerYear);
+    return Array.from(set).sort((a, b) => a - b);
+  }, [activeChecks, viewYear, pickerYear]);
+
+  // 當月小計
   const monthPrefix = `${viewYear}-${String(viewMonthIndex + 1).padStart(2, '0')}`;
   const monthSummary = useMemo(() => {
     let rec = 0;
@@ -97,6 +141,11 @@ export function CalendarTab({
 
   const selectedDayChecks = checksByDate.get(selectedDate) ?? [];
 
+  function triggerSwipeFeedback(dir: 'left' | 'right') {
+    setSwipeFeedback(dir);
+    window.setTimeout(() => setSwipeFeedback(null), 180);
+  }
+
   function goPrevMonth() {
     if (viewMonthIndex === 0) {
       setViewYear((y) => y - 1);
@@ -119,7 +168,47 @@ export function CalendarTab({
     const [y, m] = todayISO.split('-').map(Number);
     setViewYear(y);
     setViewMonthIndex(m - 1);
+    setPickerYear(y);
+    setPickerOpen(false);
     onSelectDate(todayISO);
+  }
+
+  function handleOpenPicker() {
+    setPickerYear(viewYear);
+    setPickerOpen((prev) => !prev);
+  }
+
+  function handleSelectYearMonth(year: number, monthIndex: number) {
+    setViewYear(year);
+    setViewMonthIndex(monthIndex);
+    setPickerOpen(false);
+  }
+
+  // 手機觸控左右滑動換月（防垂直捲動誤觸）
+  function handleTouchStart(e: React.TouchEvent<HTMLDivElement>) {
+    if (e.touches.length !== 1) return;
+    touchStartRef.current = {
+      x: e.touches[0].clientX,
+      y: e.touches[0].clientY
+    };
+  }
+
+  function handleTouchEnd(e: React.TouchEvent<HTMLDivElement>) {
+    if (!touchStartRef.current || e.changedTouches.length !== 1) return;
+    const dx = e.changedTouches[0].clientX - touchStartRef.current.x;
+    const dy = e.changedTouches[0].clientY - touchStartRef.current.y;
+    touchStartRef.current = null;
+
+    // 水平滑動超過 48px 且明顯比垂直位移大，才判定為換月手勢
+    if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      if (dx < 0) {
+        goNextMonth();
+        triggerSwipeFeedback('left');
+      } else {
+        goPrevMonth();
+        triggerSwipeFeedback('right');
+      }
+    }
   }
 
   return (
@@ -159,18 +248,35 @@ export function CalendarTab({
 
       {/* 桌面版雙欄：左月曆 / 右當日明細；手機版上下排列 */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        {/* 月曆區塊 */}
-        <div className="rounded-3xl border border-slate-200/80 bg-white p-3.5 shadow-xs sm:p-4 lg:col-span-7">
-          {/* 月份切換列 */}
+        {/* 月曆區塊（支援觸控左右滑動換月 + 年/月快速跳轉） */}
+        <div
+          onTouchStart={handleTouchStart}
+          onTouchEnd={handleTouchEnd}
+          className="relative rounded-3xl border border-slate-200/80 bg-white p-3.5 shadow-xs select-none sm:p-4 lg:col-span-7"
+        >
+          {/* 月份標題與年/月快選觸發鈕 */}
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-base font-bold text-slate-900 sm:text-lg">
-                {viewYear} 年 {viewMonthIndex + 1} 月
-                <span className="ml-1.5 text-xs font-medium text-slate-400">
+              <button
+                type="button"
+                onClick={handleOpenPicker}
+                className="group inline-flex items-center gap-1.5 rounded-xl bg-slate-50 px-2.5 py-1 text-left transition-colors hover:bg-blue-50"
+                title="點擊快速選擇年份與月份"
+              >
+                <span className="text-base font-bold text-slate-900 group-hover:text-[#1e3a5f] sm:text-lg tabular-nums">
+                  {viewYear} 年 {viewMonthIndex + 1} 月
+                </span>
+                <span className="text-xs font-medium text-slate-400">
                   民國 {toRocYear(viewYear)} 年
                 </span>
-              </h2>
-              <div className="mt-0.5 flex flex-wrap items-center gap-x-3 text-[11px] text-slate-500 tabular-nums">
+                <ChevronDown
+                  className={`h-4 w-4 text-slate-500 transition-transform ${
+                    pickerOpen ? 'rotate-180 text-[#1e3a5f]' : ''
+                  }`}
+                />
+              </button>
+
+              <div className="mt-1 flex flex-wrap items-center gap-x-3 px-1 text-[11px] text-slate-500 tabular-nums">
                 <span>
                   本月應收：<strong className="text-emerald-700">{formatCurrency(monthSummary.rec)}</strong>
                 </span>
@@ -207,6 +313,91 @@ export function CalendarTab({
             </div>
           </div>
 
+          {/* 年／月快速跳轉面板（跨年跨月 1 秒直達，並顯示各月份支票張數！） */}
+          {pickerOpen && (
+            <div className="mb-3 rounded-2xl border border-blue-200 bg-blue-50/40 p-3 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPickerYear((y) => y - 1)}
+                    className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:bg-slate-50"
+                    aria-label="上一年"
+                  >
+                    <ChevronLeft className="h-4 w-4" />
+                  </button>
+
+                  <select
+                    value={pickerYear}
+                    onChange={(e) => setPickerYear(Number(e.target.value))}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-sm font-bold text-slate-900 tabular-nums"
+                  >
+                    {quickYears.map((y) => (
+                      <option key={y} value={y}>
+                        {y} 年（民國 {toRocYear(y)} 年）
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={() => setPickerYear((y) => y + 1)}
+                    className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:bg-slate-50"
+                    aria-label="下一年"
+                  >
+                    <ChevronRight className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setPickerOpen(false)}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-white hover:text-slate-600"
+                  aria-label="關閉快選面板"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {/* 12 個月快選格（標註該月有多少張支票） */}
+              <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-6">
+                {MONTHS.map((m) => {
+                  const ymKey = `${pickerYear}-${String(m).padStart(2, '0')}`;
+                  const count = countByYearMonth.get(ymKey) ?? 0;
+                  const isCurrentViewing = pickerYear === viewYear && m - 1 === viewMonthIndex;
+
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => handleSelectYearMonth(pickerYear, m - 1)}
+                      className={`flex flex-col items-center justify-center rounded-xl border py-2 text-xs font-semibold transition-all ${
+                        isCurrentViewing
+                          ? 'border-[#1e3a5f] bg-[#1e3a5f] text-white shadow-xs'
+                          : count > 0
+                            ? 'border-blue-200 bg-white text-slate-800 hover:border-blue-400 hover:bg-blue-50'
+                            : 'border-slate-200/80 bg-white/70 text-slate-500 hover:bg-white'
+                      }`}
+                    >
+                      <span>{m} 月</span>
+                      <span
+                        className={`mt-0.5 text-[10px] tabular-nums ${
+                          isCurrentViewing
+                            ? 'text-blue-200'
+                            : count > 0
+                              ? 'font-bold text-blue-600'
+                              : 'text-slate-300'
+                        }`}
+                      >
+                        {count > 0 ? `${count} 張` : '—'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* 星期標題 */}
           <div className="mb-1 grid grid-cols-7 text-center text-xs font-semibold text-slate-400">
             {WEEKDAYS.map((w, idx) => (
@@ -219,8 +410,16 @@ export function CalendarTab({
             ))}
           </div>
 
-          {/* 月曆格子 */}
-          <div className="grid grid-cols-7 gap-1">
+          {/* 月曆格子（支援平滑手勢切換回饋） */}
+          <div
+            className={`grid grid-cols-7 gap-1 transition-transform duration-150 ${
+              swipeFeedback === 'left'
+                ? '-translate-x-1.5 opacity-80'
+                : swipeFeedback === 'right'
+                  ? 'translate-x-1.5 opacity-80'
+                  : 'translate-x-0 opacity-100'
+            }`}
+          >
             {gridCells.map((cell) => {
               const dayChecks = checksByDate.get(cell.dateISO) ?? [];
               const recSum = dayChecks
@@ -295,7 +494,7 @@ export function CalendarTab({
             })}
           </div>
 
-          {/* 圖例 */}
+          {/* 圖例與手機手勢提示 */}
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5 text-[11px] text-slate-500">
             <div className="flex items-center gap-3">
               <span className="inline-flex items-center gap-1">
@@ -308,11 +507,12 @@ export function CalendarTab({
               </span>
             </div>
             <div className="flex items-center gap-3">
-              <span className="inline-flex items-center gap-1">
+              <span className="text-slate-400 sm:hidden">左右滑換月・點標題快選年月</span>
+              <span className="hidden items-center gap-1 sm:inline-flex">
                 <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
                 含待匯款
               </span>
-              <span className="inline-flex items-center gap-1">
+              <span className="hidden items-center gap-1 sm:inline-flex">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
                 已全數匯款
               </span>
