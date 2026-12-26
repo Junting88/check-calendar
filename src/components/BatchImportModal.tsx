@@ -1,6 +1,7 @@
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Ban,
   Camera,
   CheckCheck,
   Images,
@@ -9,7 +10,8 @@ import {
   Sparkles,
   Trash2,
   WifiOff,
-  X
+  X,
+  ZoomIn
 } from 'lucide-react';
 import type { AppSettings, CheckRecord, CheckType } from '../types';
 import { TAIWAN_BANKS, findBankByCode } from '../data/taiwanBanks';
@@ -17,6 +19,12 @@ import { compressCheckPhoto } from '../utils/image';
 import { formatRocDate } from '../utils/format';
 import { recognizeChecksInPhotoWithGemini } from '../services/geminiOcr';
 import { formatNetworkError, isDeviceOnline } from '../services/syncEngine';
+import {
+  findDuplicateInExisting,
+  isSameCheckNumber,
+  normalizeCheckNumber
+} from '../utils/checkValidation';
+import { PhotoViewerModal } from './PhotoViewerModal';
 
 interface QueuedPhoto {
   id: string;
@@ -36,7 +44,7 @@ interface BatchDraftItem {
   bankCode: string;
   bankName: string;
   payee: string;
-  dueDate: string; // 空字串代表未辨識出應到日期，強制高亮提醒！
+  dueDate: string;
   issueDate?: string;
   note: string;
   warning?: string;
@@ -73,6 +81,60 @@ export function BatchImportModal({
   const [progressText, setProgressText] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [saving, setSaving] = useState<boolean>(false);
+  const [previewPhoto, setPreviewPhoto] = useState<{ url: string; title: string } | null>(null);
+
+  // 即時嚴格比對每一筆的「系統重複」與「批次內重複」＋「同批相同金額防幻覺提醒」
+  const draftDiagnostics = useMemo(() => {
+    const dupMap = new Map<string, string>(); // draftId -> 禁止寫入原因
+    const amountCounts = new Map<string, number>();
+
+    for (const d of drafts) {
+      const amt = d.amountStr.trim();
+      if (amt && Number(amt) > 0) {
+        amountCounts.set(amt, (amountCounts.get(amt) ?? 0) + 1);
+      }
+    }
+
+    for (let i = 0; i < drafts.length; i++) {
+      const d = drafts[i];
+      if (!normalizeCheckNumber(d.checkNumber)) continue;
+
+      // 1. 與系統內既有支票（含存根純數字 vs 正本字軌）比對
+      const existingDup = findDuplicateInExisting(d.checkNumber, existingChecks);
+      if (existingDup) {
+        dupMap.set(
+          d.draftId,
+          `與系統既有支票重複（票號 ${existingDup.checkNumber}｜${existingDup.bankName}｜到期 ${existingDup.dueDate}｜$${existingDup.amount.toLocaleString('zh-TW')}），禁止重複寫入！`
+        );
+        continue;
+      }
+
+      // 2. 與本批前面幾張自我重複比對（例如存根跟支票分開拍了兩張、或同張票重複選了兩次）
+      for (let j = 0; j < i; j++) {
+        if (isSameCheckNumber(drafts[j].checkNumber, d.checkNumber)) {
+          dupMap.set(
+            d.draftId,
+            `與本批第 ${j + 1} 筆票號相同（${drafts[j].checkNumber}），疑似重複拍攝同張支票或存根，禁止重複寫入！`
+          );
+          break;
+        }
+      }
+    }
+
+    const sameAmountAlerts = new Set<string>();
+    for (const d of drafts) {
+      const amt = d.amountStr.trim();
+      if (amt && (amountCounts.get(amt) ?? 0) >= 2) {
+        sameAmountAlerts.add(d.draftId);
+      }
+    }
+
+    return {
+      dupMap,
+      duplicateCount: dupMap.size,
+      sameAmountAlerts
+    };
+  }, [drafts, existingChecks]);
 
   async function handleAddFiles(fileList: FileList | null) {
     if (!fileList || fileList.length === 0) return;
@@ -94,7 +156,7 @@ export function BatchImportModal({
           status: 'queued'
         });
       } catch {
-        // 略過無法讀取的圖檔
+        // 略過無效圖檔
       }
     }
 
@@ -126,9 +188,13 @@ export function BatchImportModal({
     const targets = photos.filter((p) => p.status === 'queued' || p.status === 'error');
     for (let i = 0; i < targets.length; i++) {
       const target = targets[i];
-      setProgressText(`正在 AI 辨識第 ${i + 1} / ${targets.length} 張照片（自動拆分多張支票／存根）...`);
+      setProgressText(
+        `正在逐張獨立 AI 辨識第 ${i + 1} / ${targets.length} 張（防金額幻覺＋自動合併未撕開支票與存根）...`
+      );
       setPhotos((prev) =>
-        prev.map((p) => (p.id === target.id ? { ...p, status: 'processing', errorText: undefined } : p))
+        prev.map((p) =>
+          p.id === target.id ? { ...p, status: 'processing', errorText: undefined } : p
+        )
       );
 
       try {
@@ -188,7 +254,6 @@ export function BatchImportModal({
       prev.map((d) => {
         if (d.draftId !== draftId) return d;
         const next = { ...d, ...patch };
-        // 若使用者補上到期日，清除缺到期日警告
         if (patch.dueDate && next.warning?.includes('應到日期')) {
           next.warning = undefined;
         }
@@ -201,10 +266,23 @@ export function BatchImportModal({
     setDrafts((prev) => prev.filter((d) => d.draftId !== draftId));
   }
 
+  function removeAllDuplicates() {
+    setDrafts((prev) => prev.filter((d) => !draftDiagnostics.dupMap.has(d.draftId)));
+    setErrorMsg('');
+  }
+
   async function handleSaveAll() {
     if (drafts.length === 0) return;
 
-    // 嚴格防呆：絕不把「沒有填應到日期」或「金額無效」的支票亂塞進今天！
+    // 硬性防呆 1：只要有任何重複票號，絕對不允許寫入！
+    if (draftDiagnostics.duplicateCount > 0) {
+      setErrorMsg(
+        `禁止寫入：清單中有 ${draftDiagnostics.duplicateCount} 筆支票號碼重複（已標記紅框）。請先按「一鍵移除全部重複項」或修正票號後再匯入！`
+      );
+      return;
+    }
+
+    // 硬性防呆 2：缺應到日期、金額、銀行不得寫入
     const invalidIdx = drafts.findIndex(
       (d) => !d.dueDate || !Number(d.amountStr) || Number(d.amountStr) <= 0 || !d.bankName.trim()
     );
@@ -246,18 +324,19 @@ export function BatchImportModal({
   }
 
   const queuedCount = photos.filter((p) => p.status === 'queued' || p.status === 'error').length;
+  const hasDuplicates = draftDiagnostics.duplicateCount > 0;
 
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/65 backdrop-blur-[2px] sm:items-center sm:p-4">
       <div className="flex max-h-[94vh] w-full max-w-2xl flex-col overflow-hidden rounded-t-3xl bg-white shadow-2xl sm:rounded-3xl">
-        {/* 頂部標題與單張／批次切換 */}
+        {/* 頂部標題 */}
         <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <Layers className="h-5 w-5 text-[#1e3a5f]" />
             <div>
               <h2 className="text-base font-bold text-slate-900">批次多張拍照／存根匯入</h2>
               <p className="text-[11px] text-slate-500">
-                可一次多選多張照片，若單張照片內含多聯支票存根也會自動拆成多筆！
+                支援「元月＝1月」、未撕開支票＋存根自動合併、重複票號嚴格禁止寫入
               </p>
             </div>
           </div>
@@ -293,10 +372,10 @@ export function BatchImportModal({
             </div>
           )}
 
-          {/* 預設批次條件（拍整本存根時，預設銀行超省時間！） */}
+          {/* 預設批次條件 */}
           <div className="rounded-2xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-2.5">
             <div className="text-xs font-bold text-slate-700">
-              這批支票／存根的預設欄位（拍同一本支票存根時填一次銀行即可自動套用全部）
+              這批支票／存根的預設欄位（拍同一本存根時填一次銀行即可自動套用全部）
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <select
@@ -429,6 +508,25 @@ export function BatchImportModal({
             )}
           </div>
 
+          {/* 嚴格重複阻擋橫幅 */}
+          {hasDuplicates && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border-2 border-rose-400 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-900">
+              <div className="flex items-center gap-2">
+                <Ban className="h-4 w-4 shrink-0 text-rose-600" />
+                <span>
+                  偵測到 <strong>{draftDiagnostics.duplicateCount} 筆</strong> 重複支票號碼，已禁止寫入！
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={removeAllDuplicates}
+                className="rounded-lg bg-rose-600 px-3 py-1 text-xs font-bold text-white hover:bg-rose-700"
+              >
+                一鍵移除全部重複項
+              </button>
+            </div>
+          )}
+
           {errorMsg && (
             <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-700">
               {errorMsg}
@@ -440,46 +538,58 @@ export function BatchImportModal({
             <div className="space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-slate-700">
-                  辨識完成清單（共 {drafts.length} 張支票，可直接微調後一次匯入）
+                  辨識清單（共 {drafts.length} 張｜點左方縮圖可放大原圖核對金額）
                 </span>
               </div>
 
               {drafts.map((d, index) => {
-                const isDup =
-                  d.checkNumber.trim() &&
-                  existingChecks.some(
-                    (c) =>
-                      !c.deletedAt &&
-                      c.checkNumber.trim().toUpperCase() === d.checkNumber.trim().toUpperCase()
-                  );
+                const dupReason = draftDiagnostics.dupMap.get(d.draftId);
+                const sameAmountAlert = draftDiagnostics.sameAmountAlerts.has(d.draftId);
 
                 return (
                   <div
                     key={d.draftId}
                     className={`rounded-2xl border p-3 space-y-2.5 ${
-                      !d.dueDate || d.warning
-                        ? 'border-amber-300 bg-amber-50/40'
-                        : 'border-slate-200 bg-white'
+                      dupReason
+                        ? 'border-2 border-rose-400 bg-rose-50/50'
+                        : !d.dueDate || d.warning || sameAmountAlert
+                          ? 'border-amber-300 bg-amber-50/40'
+                          : 'border-slate-200 bg-white'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
-                        <img
-                          src={d.sourcePhotoUrl}
-                          alt="縮圖"
-                          className="h-10 w-10 rounded-lg border border-slate-200 object-cover"
-                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPreviewPhoto({
+                              url: d.sourcePhotoUrl,
+                              title: `第 ${index + 1} 筆原圖核對｜票號 ${d.checkNumber || '未填'}`
+                            })
+                          }
+                          className="group relative h-11 w-11 shrink-0 overflow-hidden rounded-lg border border-slate-300 bg-slate-900"
+                          title="點擊放大檢視原圖核對金額與日期"
+                        >
+                          <img
+                            src={d.sourcePhotoUrl}
+                            alt="縮圖"
+                            className="h-full w-full object-cover"
+                          />
+                          <span className="absolute inset-0 flex items-center justify-center bg-slate-900/35 text-white opacity-80 group-hover:opacity-100">
+                            <ZoomIn className="h-4 w-4" />
+                          </span>
+                        </button>
                         <div>
-                          <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-slate-800">
                             <span>第 {index + 1} 筆</span>
                             {d.isStub && (
                               <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] text-blue-700">
                                 支票存根
                               </span>
                             )}
-                            {isDup && (
-                              <span className="rounded bg-amber-200 px-1.5 py-0.5 text-[10px] text-amber-900">
-                                疑似重複票號
+                            {dupReason && (
+                              <span className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] text-white">
+                                🚫 票號重複・禁止寫入
                               </span>
                             )}
                           </div>
@@ -500,6 +610,22 @@ export function BatchImportModal({
                         <Trash2 className="h-4 w-4" />
                       </button>
                     </div>
+
+                    {dupReason && (
+                      <div className="flex items-start gap-1.5 rounded-lg bg-rose-100 px-2.5 py-1.5 text-[11px] font-semibold text-rose-900">
+                        <Ban className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600" />
+                        <span>{dupReason}</span>
+                      </div>
+                    )}
+
+                    {sameAmountAlert && !dupReason && (
+                      <div className="flex items-start gap-1.5 rounded-lg bg-amber-100/80 px-2.5 py-1.5 text-[11px] font-medium text-amber-900">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
+                        <span>
+                          同批出現相同金額（${Number(d.amountStr).toLocaleString('zh-TW')}），請點左方縮圖放大確認原圖金額無誤！
+                        </span>
+                      </div>
+                    )}
 
                     {d.warning && (
                       <div className="flex items-start gap-1.5 rounded-lg bg-amber-100/80 px-2.5 py-1.5 text-[11px] font-medium text-amber-900">
@@ -550,7 +676,11 @@ export function BatchImportModal({
                         value={d.checkNumber}
                         onChange={(e) => updateDraft(d.draftId, { checkNumber: e.target.value })}
                         placeholder="支票號碼"
-                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs uppercase text-slate-900"
+                        className={`rounded-lg border px-2.5 py-1.5 font-mono text-xs uppercase ${
+                          dupReason
+                            ? 'border-rose-500 bg-rose-50 text-rose-900'
+                            : 'border-slate-300 bg-white text-slate-900'
+                        }`}
                       />
 
                       <input
@@ -587,15 +717,28 @@ export function BatchImportModal({
           </button>
           <button
             type="button"
-            disabled={drafts.length === 0 || running || saving}
+            disabled={drafts.length === 0 || running || saving || hasDuplicates}
             onClick={handleSaveAll}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#1e3a5f] px-5 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-[#162d4b] disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#1e3a5f] px-5 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-[#162d4b] disabled:cursor-not-allowed disabled:bg-slate-300"
           >
             <CheckCheck className="h-4 w-4" />
-            {saving ? '匯入中...' : `一鍵全部匯入（${drafts.length} 張）`}
+            {hasDuplicates
+              ? '請先移除重複票號'
+              : saving
+                ? '匯入中...'
+                : `一鍵全部匯入（${drafts.length} 張）`}
           </button>
         </div>
       </div>
+
+      {/* 點縮圖放大檢視原圖 */}
+      {previewPhoto && (
+        <PhotoViewerModal
+          photoUrl={previewPhoto.url}
+          title={previewPhoto.title}
+          onClose={() => setPreviewPhoto(null)}
+        />
+      )}
     </div>
   );
 }

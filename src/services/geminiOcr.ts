@@ -5,49 +5,66 @@ import {
   parseChineseAmount,
   parseRocToIsoDate
 } from '../utils/format';
+import { deduplicateSamePhotoItems } from '../utils/checkValidation';
 
-const OCR_SYSTEM_PROMPT = `你是台灣「支票正本」與「支票簿存根聯（支票存根）」精準辨識專家。
-請仔細閱讀照片，特別注意以下台灣支票與存根實務規則：
-1. 【支援一圖多張】：這張照片裡可能只有 1 張支票／存根，也可能「同時拍了多張支票」或「一整頁上下排列的 2～3 張支票存根」。請把照片裡**每一張可辨識的支票／存根**都各自獨立輸出為 items 陣列裡的一筆！
-2. 【旋轉方向】：照片可能是直拍旋轉 90 度或倒置，請先判斷正確閱讀方向再精準讀取。
-3. 【⚠️ 最重要：支票存根的兩個日期嚴格區分】：
-   - 台灣支票存根上常**同時有兩個日期欄位**：
-     (a) 「開票日／發票日／出票日／日期」（開票當天的日期） → 放進 issueDate
-     (b) 「到期日／應到日期／兌現日／票期」（支票要兌現的那一天） → 放進 dueDate 與 rawRocDate！
-   - ⚠️ 絕對不要把「開票日」誤當成「到期日」！若存根上「到期日」有寫，dueDate 必須是「到期日」（民國年 + 1911 轉西元 YYYY-MM-DD）。
-   - 若到期日只手寫簡寫如「1/31」或「2.15」（沒重複寫年份），請保留在 rawRocDate（例如 "1/31"），並依開票日推算跨年後的西元日期填入 dueDate。
-   - 若存根或支票上真的完全沒寫到期日或看不清楚，dueDate 請回傳 null（不要亂猜今天！）。
-4. 【金額】：同時讀取阿拉伯數字（如 41,250）與國字大寫（若有），注意手寫數字與逗號。
-5. 【金融機構與票號】：
-   - 付款機構可能是銀行、信用合作社（如花蓮第一信用合作社 中華分社）或農漁會。存根聯若沒印銀行名稱，bankName 請回傳 null。
-   - 支票號碼優先回傳含英文字軌的完整號碼（例如 KZ7468210）。
-6. 【收款人／抬頭】：讀取受款人／抬頭／憑票祈付／廠商名稱；若寫「現金」請如實填「現金」。
+/**
+ * ⚠️ 反幻覺關鍵設計：
+ * 1. 絕不在 Prompt 寫任何假數字範例（例如 41250、150000），杜絕小模型抄寫範例或重複前張金額的幻覺！
+ * 2. 要求先逐字抄錄畫面上實際看到的 rawAmountText / rawDateText，再轉成結構化數值。
+ * 3. 明確教導「未撕開支票＋存根一起拍」以相同票號合併為同一筆，並完全支援台灣「元月＝1月」。
+ */
+const OCR_SYSTEM_PROMPT = `你是台灣「支票正本」與「支票簿存根聯」高精準度財務核對專家。
+請嚴格依據「這張照片中肉眼真實看到的文字」進行辨識，嚴禁猜測或編造任何未出現在圖片中的金額與日期！
 
-請嚴格只回傳純 JSON（不要 Markdown 標記、不要多餘文字），格式如下：
+請務必遵守以下 7 條台灣支票與存根實務規則：
+1. 【未撕開支票＋存根一起拍（同票號合併）】：
+   - 照片若同時拍到「左邊存根聯＋右邊尚未撕下的支票正本」，先比對兩邊的支票號碼（或 7 碼數字序號）。
+   - 只要票號相同，它們就是「同一張支票」，**必須合併成 items 裡的單一筆紀錄**（絕不可重複拆成 2 筆！）。
+   - 合併時以支票正本的金額、國字大寫、銀行名稱、到票日為準，並用存根聯輔助比對受款人與開票日；若兩邊金額明顯不同，請在 confidenceNote 特別警告！
+2. 【一圖多張獨立支票／多聯存根】：
+   - 只有當照片中出現「不同支票號碼」的多張支票（例如整頁上下 2～3 張不同票號的存根聯），才各自獨立輸出為 items 裡的多筆。
+   - **每一筆的金額必須各自獨立從該張紙上重新讀取，嚴禁把上一張的金額複製到下一張！**
+3. 【旋轉方向】：照片可能直拍旋轉 90 度或倒置，先判斷正確閱讀方向再讀字。
+4. 【台灣「元月」與民國年日期】：
+   - 台灣人常把 1 月寫成「元月」或「正月」（例如「116年元月9日」＝ 2027-01-09、「元月31日」＝ 1月31日），「臘月」＝ 12月，請正確轉換！
+   - 民國年轉西元年公式：西元年 = 民國年 + 1911。
+5. 【嚴格區分「開票日」與「應到日期（到期日）」】：
+   - 支票存根常同時有「開票日／發票日／出票日」與「到期日／應到日期／兌現日」兩個欄位。
+   - dueDate 必須嚴格填入「到期日／應到日期」，開票日放入 issueDate！
+   - 絕對不可把開票日誤當成到期日；若存根上真的完全看不到到期日，dueDate 必須回傳 null（不可亂填今天！）。
+6. 【先抄錄原文再轉數字（防金額幻覺）】：
+   - 必須先在 rawAmountText 逐字抄錄你看到的手寫／印刷數字金額（例如看到什麼就照抄），再將其精確轉為純整數 amount。
+   - 若看不清楚金額，amount 回傳 null，嚴禁猜測。
+7. 【金融機構與票號】：
+   - 機構可能是銀行、信用合作社或農漁會；若存根聯上沒印銀行名，bankName 回傳 null。
+   - 支票號碼優先回傳含英文字軌的完整號碼（印在右上角或存根上方）。
+
+請嚴格只回傳純 JSON（不要 Markdown 標記、不要多餘文字）：
 {
   "items": [
     {
-      "isStub": true,
-      "amount": 41250,
-      "amountChinese": "肆萬壹仟貳佰伍拾元整",
-      "checkNumber": "KZ7468210",
-      "bankCode": "215",
-      "bankName": "花蓮第一信用合作社 中華分社",
-      "payee": "國民商行",
-      "issueDate": "2026-12-26",
-      "rawRocDate": "116/01/09",
-      "dueDate": "2027-01-09",
-      "confidenceNote": "支票存根辨識完成（已區分開票日與到期日）"
+      "isStub": <boolean: 若僅有存根聯為true，含支票正本為false>,
+      "rawAmountText": <string或null: 圖片上親眼看到的金額原文>,
+      "amount": <純整數或null>,
+      "amountChinese": <string或null: 國字大寫金額原文>,
+      "checkNumber": <string或null: 完整支票號碼>,
+      "bankCode": <string或null: 3碼金融機構代碼>,
+      "bankName": <string或null: 銀行或信用合作社及分行分社全名>,
+      "payee": <string或null: 收款人或受款人>,
+      "issueDate": <string或null: 開票日YYYY-MM-DD或原始民國日>,
+      "rawRocDate": <string或null: 圖片上看到的應到日期原文，如含元月請照實寫出>,
+      "dueDate": <string或null: 應到日期YYYY-MM-DD>,
+      "confidenceNote": <string: 簡短核對備註>
     }
   ]
 }`;
 
 const PREFERRED_MODELS = [
-  'gemini-3.5-flash-lite',
   'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
   'gemini-3-flash',
-  'gemini-2.5-flash-lite',
-  'gemini-2.5-flash'
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite'
 ];
 
 let cachedWorkingModel: string | null = null;
@@ -127,7 +144,7 @@ async function callGeminiModel(
         }
       ],
       generationConfig: {
-        temperature: 0.1,
+        temperature: 0, // 零隨機度，最大程度抑制數字幻覺
         responseMimeType: 'application/json'
       }
     })
@@ -138,12 +155,23 @@ function normalizeParsedItem(
   parsed: Record<string, unknown>,
   usedModel: string
 ): OcrResult {
-  const numericAmount =
-    typeof parsed.amount === 'number'
+  const rawAmountText =
+    typeof parsed.rawAmountText === 'string' && parsed.rawAmountText.trim()
+      ? parsed.rawAmountText.trim()
+      : undefined;
+
+  let numericAmount =
+    typeof parsed.amount === 'number' && Number.isFinite(parsed.amount) && parsed.amount > 0
       ? Math.round(parsed.amount)
       : typeof parsed.amount === 'string'
         ? Number(parsed.amount.replace(/[^\d.]/g, '')) || undefined
         : undefined;
+
+  // 若 rawAmountText 有明確數字而 amount 漏轉，直接由原文解析
+  if (!numericAmount && rawAmountText) {
+    const extracted = Number(rawAmountText.replace(/[^\d]/g, ''));
+    if (extracted > 0) numericAmount = extracted;
+  }
 
   const amountChinese =
     typeof parsed.amountChinese === 'string' && parsed.amountChinese.trim()
@@ -171,7 +199,7 @@ function normalizeParsedItem(
     bankCode = findBankByName(bankName)?.code;
   }
 
-  // 解析開票日（僅供參考與推算簡寫到期日跨年）
+  // 解析開票日（支援元月與民國年）
   let issueDate =
     typeof parsed.issueDate === 'string' && parsed.issueDate.trim()
       ? parsed.issueDate.trim()
@@ -180,7 +208,7 @@ function normalizeParsedItem(
     issueDate = parseRocToIsoDate(issueDate) ?? undefined;
   }
 
-  // 解析應到日期（優先標準西元 → 民國完整日 → 存根簡寫月/日依開票日跨年推算）
+  // 解析應到日期（優先標準西元 → 含「元月」的民國完整日 → 存根簡寫月/日依開票日跨年推算）
   const rawRocDate =
     typeof parsed.rawRocDate === 'string' && parsed.rawRocDate.trim()
       ? parsed.rawRocDate.trim()
@@ -193,8 +221,15 @@ function normalizeParsedItem(
   if (dueDate && !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
     dueDate = inferDueDateFromShortMonthDay(dueDate, issueDate) ?? undefined;
   }
-  if (!dueDate && rawRocDate) {
-    dueDate = inferDueDateFromShortMonthDay(rawRocDate, issueDate) ?? undefined;
+  // 若原文有「元月」或明確民國日期，再次用程式端解析交叉核對
+  if (rawRocDate) {
+    const parsedFromRaw = inferDueDateFromShortMonthDay(rawRocDate, issueDate);
+    if (!dueDate && parsedFromRaw) {
+      dueDate = parsedFromRaw;
+    } else if (parsedFromRaw && /元\s*月|正\s*月/.test(rawRocDate) && dueDate !== parsedFromRaw) {
+      // 若 AI 沒認出「元月=1月」，直接以我們精準解析的結果修正！
+      dueDate = parsedFromRaw;
+    }
   }
 
   const isStub = Boolean(parsed.isStub);
@@ -236,7 +271,9 @@ function normalizeParsedItem(
 }
 
 /**
- * 辨識一張照片裡的「單張或多張」支票／支票存根（一頁多聯存根自動拆成多筆！）
+ * 辨識一張照片裡的「單張或多張」支票／支票存根：
+ * - 若支票與存根未撕開一起拍，依票號自動合併成同一筆（不重複、並互驗金額）
+ * - 支援台灣「元月＝1月」寫法與零隨機度（temperature: 0）反金額幻覺
  */
 export async function recognizeChecksInPhotoWithGemini(
   dataUrl: string,
@@ -316,8 +353,11 @@ export async function recognizeChecksInPhotoWithGemini(
     .filter((item) => item && typeof item === 'object')
     .map((item) => normalizeParsedItem(item, usedModel));
 
-  return normalized.length > 0
-    ? normalized
+  // 未撕開「存根＋支票正本」同票號自動合併去重
+  const deduped = deduplicateSamePhotoItems(normalized);
+
+  return deduped.length > 0
+    ? deduped
     : [
         {
           dueDateMissingWarning: '未偵測到清晰的支票或存根內容，請重拍或手動輸入。',
@@ -326,9 +366,6 @@ export async function recognizeChecksInPhotoWithGemini(
       ];
 }
 
-/**
- * 單張模式快捷介面（若該照片內含多張存根，會自動提示可切到批次模式）
- */
 export async function recognizeCheckWithGemini(
   dataUrl: string,
   apiKey: string

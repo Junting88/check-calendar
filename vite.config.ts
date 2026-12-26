@@ -2,6 +2,7 @@ import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { VitePWA } from 'vite-plugin-pwa';
+import { APP_VERSION } from './src/version';
 
 /**
  * 僅在正式版建置注入嚴格 Content-Security-Policy (CSP)：
@@ -34,6 +35,30 @@ function injectStrictProductionCsp(): Plugin {
   };
 }
 
+/**
+ * 每次建置自動產出 dist/version.json，供手機端免進後台即自動比對線上版本是否更新！
+ */
+function emitVersionManifestPlugin(): Plugin {
+  return {
+    name: 'emit-version-manifest',
+    apply: 'build',
+    generateBundle() {
+      this.emitFile({
+        type: 'asset',
+        fileName: 'version.json',
+        source: JSON.stringify(
+          {
+            version: APP_VERSION,
+            builtAt: new Date().toISOString()
+          },
+          null,
+          2
+        )
+      });
+    }
+  };
+}
+
 export default defineConfig(({ mode }) => {
   const base = mode === 'production' ? '/check-calendar/' : '/';
 
@@ -43,13 +68,16 @@ export default defineConfig(({ mode }) => {
       react(),
       tailwindcss(),
       injectStrictProductionCsp(),
+      emitVersionManifestPlugin(),
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg'],
         workbox: {
           skipWaiting: true,
           clientsClaim: true,
-          cleanupOutdatedCaches: true
+          cleanupOutdatedCaches: true,
+          // version.json 永遠直連線上，不快取，確保版本偵測 100% 即時準確
+          navigateFallbackDenylist: [/version\.json$/]
         },
         manifest: {
           name: '票曆 CheckCalendar — 支票日曆管理系統',

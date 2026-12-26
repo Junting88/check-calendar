@@ -22,6 +22,7 @@ import {
   WifiOff
 } from 'lucide-react';
 import type { AppSettings, CheckRecord, SyncProgress } from '../types';
+import { APP_VERSION } from '../version';
 import { QrScannerModal } from './QrScannerModal';
 import {
   isGoogleSignedIn,
@@ -244,6 +245,7 @@ export function SettingsTab({
         googleDriveRootFolderId: result.driveRootFolderId,
         googleQrCardFileId: result.qrCardFileId,
         googleQrCardUrl: result.qrCardUrl,
+        lastCloudModifiedTime: result.cloudModifiedTime,
         lastSyncedAt: new Date().toLocaleString('zh-TW')
       });
 
@@ -440,7 +442,7 @@ export function SettingsTab({
             className="inline-flex items-center gap-1 rounded-full border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-40"
           >
             <RefreshCw className="h-3 w-3" />
-            更新至最新版 (v2.0)
+            更新至最新版 ({APP_VERSION})
           </button>
           <div className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600">
             <ShieldCheck className="h-3.5 w-3.5 text-blue-600" />

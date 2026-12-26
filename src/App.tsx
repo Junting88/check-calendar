@@ -3,8 +3,12 @@ import {
   BarChart3,
   Calendar,
   Camera,
+  CloudDownload,
   CloudUpload,
+  Loader2,
+  RefreshCw,
   Settings,
+  Sparkles,
   Wallet,
   WifiOff
 } from 'lucide-react';
@@ -21,7 +25,15 @@ import {
 import { formatCurrency, getTodayISO } from './utils/format';
 import { isDeviceOnline } from './services/syncEngine';
 import { normalizeTransferPayload } from './utils/cryptoTransfer';
-import { fetchDrivePhotoDataUrl, isGoogleSignedIn } from './services/googleCloud';
+import {
+  fetchDrivePhotoDataUrl,
+  fetchRemoteSpreadsheetModifiedTime,
+  isGoogleSignedIn,
+  signInGoogle,
+  smartSyncWithGoogleCloud
+} from './services/googleCloud';
+import { isVersionDifferent } from './utils/checkValidation';
+import { APP_VERSION } from './version';
 import { CalendarTab } from './components/CalendarTab';
 import { BatchRemitTab } from './components/BatchRemitTab';
 import { StatsTab } from './components/StatsTab';
@@ -30,7 +42,7 @@ import { CheckFormModal } from './components/CheckFormModal';
 import { BatchImportModal } from './components/BatchImportModal';
 import { PhotoViewerModal } from './components/PhotoViewerModal';
 
-export const APP_VERSION = 'v2.0';
+export { APP_VERSION };
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('calendar');
@@ -40,6 +52,12 @@ export default function App() {
   const [loading, setLoading] = useState<boolean>(true);
   const [isOnline, setIsOnline] = useState<boolean>(() => isDeviceOnline());
   const [incomingTransferPayload, setIncomingTransferPayload] = useState<string>('');
+
+  // 自動偵測「線上 App 新版本」與「Google 雲端較新資料」頂部主動警示狀態
+  const [remoteAppVersion, setRemoteAppVersion] = useState<string | null>(null);
+  const [remoteDataNewer, setRemoteDataNewer] = useState<boolean>(false);
+  const [quickSyncing, setQuickSyncing] = useState<boolean>(false);
+  const [quickSyncError, setQuickSyncError] = useState<string>('');
 
   // 偵測新手機掃描加密換機 QR Code 開啟的 #transfer=...，自動跳轉設定頁填入並立刻清乾淨網址列
   useEffect(() => {
@@ -139,6 +157,112 @@ export default function App() {
       window.removeEventListener('offline', handleOffline);
     };
   }, []);
+
+  // 自動背景輕量檢查：① 線上是否有新版 App（version.json）② 雲端試算表是否有另一台手機剛同步的新資料
+  useEffect(() => {
+    let cancelled = false;
+
+    async function checkRemoteStatus() {
+      if (!isDeviceOnline()) return;
+
+      // 1. 檢查線上 version.json 是否與目前 APP_VERSION 不同
+      try {
+        const res = await fetch(`./version.json?t=${Date.now()}`, { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (!cancelled && typeof data.version === 'string') {
+            if (isVersionDifferent(APP_VERSION, data.version)) {
+              setRemoteAppVersion(data.version);
+            } else {
+              setRemoteAppVersion(null);
+            }
+          }
+        }
+      } catch {
+        // 本機開發或離線時略過
+      }
+
+      // 2. 若已連線 Google 且有試算表 ID，檢查雲端最後修改時間是否比本機上次同步更晚
+      if (settings.googleSpreadsheetId && isGoogleSignedIn()) {
+        try {
+          const remoteMod = await fetchRemoteSpreadsheetModifiedTime(settings.googleSpreadsheetId);
+          if (!cancelled && remoteMod) {
+            const remoteTs = Date.parse(remoteMod);
+            const localTs = settings.lastCloudModifiedTime
+              ? Date.parse(settings.lastCloudModifiedTime)
+              : 0;
+            // 容許 3 秒時鐘誤差，超過即標記雲端版本較新
+            setRemoteDataNewer(remoteTs > localTs + 3000);
+          }
+        } catch {
+          // 靜默失敗不干擾使用者
+        }
+      }
+    }
+
+    checkRemoteStatus();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') checkRemoteStatus();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    const interval = window.setInterval(checkRemoteStatus, 5 * 60 * 1000); // 每 5 分鐘自動檢查一次
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisible);
+      window.clearInterval(interval);
+    };
+  }, [isOnline, settings.googleSpreadsheetId, settings.lastCloudModifiedTime]);
+
+  async function handleQuickForceUpdate() {
+    try {
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+      }
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+    } catch {
+      // 略過
+    }
+    const baseUrl = window.location.origin + window.location.pathname.replace(/[^/]*$/, '');
+    window.location.replace(`${baseUrl}?updated=${Date.now()}`);
+  }
+
+  async function handleTopBarQuickSync() {
+    if (!isOnline || quickSyncing) return;
+    if (!settings.googleClientId.trim()) {
+      setActiveTab('settings');
+      return;
+    }
+    setQuickSyncing(true);
+    setQuickSyncError('');
+    try {
+      if (!isGoogleSignedIn()) {
+        await signInGoogle(settings.googleClientId.trim());
+      }
+      const result = await smartSyncWithGoogleCloud(checks, settings, {
+        onPhotoCheckpointed: handleCheckpointCheck
+      });
+      await handleReplaceAllChecks(result.mergedChecks);
+      handleUpdateSettings({
+        ...settings,
+        googleSpreadsheetId: result.spreadsheetId,
+        googleDriveRootFolderId: result.driveRootFolderId,
+        googleQrCardFileId: result.qrCardFileId,
+        googleQrCardUrl: result.qrCardUrl,
+        lastCloudModifiedTime: result.cloudModifiedTime,
+        lastSyncedAt: new Date().toLocaleString('zh-TW')
+      });
+      setRemoteDataNewer(false);
+    } catch (err) {
+      setQuickSyncError(err instanceof Error ? err.message : '快速同步失敗');
+    } finally {
+      setQuickSyncing(false);
+    }
+  }
 
   // 排除軟刪除紀錄供畫面呈現（軟刪除紀錄保留至下次連線同步清除雲端）
   const visibleChecks = useMemo(
@@ -383,7 +507,27 @@ export default function App() {
           </button>
         </div>
 
-        {/* 離線／待同步狀態防呆提示條（低干擾、一目了然） */}
+        {/* 主動警示列 1：雲端 App 版本與本機不同（免進後台自動提醒，一鍵更新！） */}
+        {isOnline && remoteAppVersion && (
+          <div className="border-t border-white/15 bg-gradient-to-r from-indigo-600 to-purple-600 px-4 py-2">
+            <div className="mx-auto flex max-w-5xl items-center justify-between gap-2 text-xs font-semibold text-white">
+              <span className="inline-flex items-center gap-1.5">
+                <Sparkles className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                雲端已有新版票曆（線上 {remoteAppVersion}，本機 {APP_VERSION}）
+              </span>
+              <button
+                type="button"
+                onClick={handleQuickForceUpdate}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-white px-3 py-1 text-xs font-bold text-indigo-700 shadow-xs hover:bg-indigo-50"
+              >
+                <RefreshCw className="h-3 w-3" />
+                立即更新
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* 主動警示列 2：離線 ／ 雲端資料較新 ／ 本機待同步（不用進設定頁，頂部直接一鍵同步！） */}
         {!isOnline ? (
           <div className="border-t border-white/10 bg-amber-600/95 px-4 py-1.5 text-center text-xs font-medium text-white">
             <span className="inline-flex items-center gap-1.5">
@@ -392,21 +536,48 @@ export default function App() {
               {pendingSyncCount > 0 ? `｜待恢復訊號後同步 ${pendingSyncCount} 筆` : ''}
             </span>
           </div>
-        ) : pendingSyncCount > 0 && settings.googleClientId && activeTab !== 'settings' ? (
-          <div className="border-t border-white/10 bg-blue-700/90 px-4 py-1.5">
-            <div className="mx-auto flex max-w-5xl items-center justify-between text-xs text-blue-50">
+        ) : (remoteDataNewer || pendingSyncCount > 0) && settings.googleClientId ? (
+          <div
+            className={`border-t border-white/15 px-4 py-1.5 ${
+              remoteDataNewer ? 'bg-sky-600' : 'bg-amber-600'
+            }`}
+          >
+            <div className="mx-auto flex max-w-5xl items-center justify-between gap-2 text-xs font-medium text-white">
               <span className="inline-flex items-center gap-1.5">
-                <CloudUpload className="h-3.5 w-3.5" />
-                本機有 {pendingSyncCount} 筆變更尚未同步至 Google 雲端
+                {remoteDataNewer ? (
+                  <>
+                    <CloudDownload className="h-3.5 w-3.5 shrink-0" />
+                    雲端已有另一台手機更新的新資料
+                    {pendingSyncCount > 0 ? `（且本機有 ${pendingSyncCount} 筆待同步）` : '，與本機不同步'}
+                  </>
+                ) : (
+                  <>
+                    <CloudUpload className="h-3.5 w-3.5 shrink-0" />
+                    本機有 {pendingSyncCount} 筆變更尚未同步至 Google 雲端
+                  </>
+                )}
               </span>
               <button
                 type="button"
-                onClick={() => setActiveTab('settings')}
-                className="rounded-lg bg-white/15 px-2.5 py-0.5 font-semibold text-white hover:bg-white/25"
+                disabled={quickSyncing}
+                onClick={handleTopBarQuickSync}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-white/20 px-3 py-1 font-bold text-white hover:bg-white/30 disabled:opacity-50"
               >
-                前往同步
+                {quickSyncing ? (
+                  <>
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    同步中...
+                  </>
+                ) : (
+                  '立即同步'
+                )}
               </button>
             </div>
+            {quickSyncError && (
+              <div className="mx-auto mt-1 max-w-5xl text-[11px] text-amber-100">
+                {quickSyncError}
+              </div>
+            )}
           </div>
         ) : null}
       </header>

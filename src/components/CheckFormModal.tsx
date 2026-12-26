@@ -16,6 +16,7 @@ import { compressCheckPhoto, rotateDataUrl90 } from '../utils/image';
 import { formatBytes, formatRocDate, getTodayISO, parseRocToIsoDate } from '../utils/format';
 import { recognizeCheckWithGemini, simulateCheckOcr } from '../services/geminiOcr';
 import { formatNetworkError, isDeviceOnline } from '../services/syncEngine';
+import { findDuplicateInExisting } from '../utils/checkValidation';
 
 interface CheckFormModalProps {
   initialRecord?: CheckRecord | null;
@@ -69,16 +70,12 @@ export function CheckFormModal({
   const [multiDetectedCount, setMultiDetectedCount] = useState<number>(1);
   const [errorMsg, setErrorMsg] = useState<string>('');
 
-  // 重複支票號碼即時檢查（排除已刪除紀錄）
-  const duplicateCheck = checkNumber.trim()
-    ? existingChecks.find(
-        (c) =>
-          !c.deletedAt &&
-          c.id !== initialRecord?.id &&
-          c.checkNumber.trim().toUpperCase() === checkNumber.trim().toUpperCase() &&
-          (!bankName.trim() || c.bankName.includes(bankName.trim().slice(0, 4)))
-      )
-    : undefined;
+  // 嚴格重複支票號碼即時檢查（支援存根純數字 vs 正本帶字軌交叉比對，重複一律禁止寫入！）
+  const duplicateCheck = findDuplicateInExisting(
+    checkNumber,
+    existingChecks,
+    initialRecord?.id
+  );
 
   async function runAiOcrOnCurrentPhoto(dataUrl: string) {
     if (!isDeviceOnline()) {
@@ -185,6 +182,12 @@ export function CheckFormModal({
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (duplicateCheck) {
+      setErrorMsg(
+        `禁止重複寫入：支票號碼 ${duplicateCheck.checkNumber} 已存在（${duplicateCheck.bankName}，到期日 ${duplicateCheck.dueDate}，金額 $${duplicateCheck.amount.toLocaleString('zh-TW')}），請勿重複建檔！`
+      );
+      return;
+    }
     const numericAmount = Number(amountStr.replace(/,/g, ''));
     if (!numericAmount || numericAmount <= 0) {
       setErrorMsg('請輸入正確的支票金額');
@@ -450,13 +453,15 @@ export function CheckFormModal({
             </div>
           )}
 
-          {/* 重複支票防呆提示 */}
+          {/* 嚴格重複支票防呆警告（禁止寫入！） */}
           {duplicateCheck && (
-            <div className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+            <div className="flex items-start gap-2.5 rounded-xl border-2 border-rose-400 bg-rose-50 p-3 text-xs font-semibold text-rose-900">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
               <div>
-                偵測到系統中已有相同票號 <strong>{duplicateCheck.checkNumber}</strong>（
-                {duplicateCheck.bankName}，到期日 {duplicateCheck.dueDate}），請確認是否重複拍照匯入。
+                🚫 <strong>重複支票號碼（已鎖定禁止寫入）</strong>：系統中已有票號{' '}
+                <strong className="font-mono">{duplicateCheck.checkNumber}</strong>（
+                {duplicateCheck.bankName}，到期日 {duplicateCheck.dueDate}，金額 $
+                {duplicateCheck.amount.toLocaleString('zh-TW')}）。請確認是否重複拍到同張支票或存根！
               </div>
             </div>
           )}
@@ -690,11 +695,12 @@ export function CheckFormModal({
           </button>
           <button
             type="button"
+            disabled={Boolean(duplicateCheck)}
             onClick={handleSubmit}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#1e3a5f] px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-[#162d4b]"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#1e3a5f] px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-[#162d4b] disabled:cursor-not-allowed disabled:bg-rose-300"
           >
             <Check className="h-4 w-4" />
-            {isEditing ? '儲存修改' : '確認匯入支票'}
+            {duplicateCheck ? '票號重複・禁止寫入' : isEditing ? '儲存修改' : '確認匯入支票'}
           </button>
         </div>
       </div>

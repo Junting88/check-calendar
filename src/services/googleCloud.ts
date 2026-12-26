@@ -483,6 +483,7 @@ export interface SmartSyncResult {
   driveRootFolderId: string;
   qrCardFileId: string;
   qrCardUrl: string;
+  cloudModifiedTime?: string;
   uploadedPhotosCount: number;
   pulledNewCount: number;
   pushedLocalNewerCount: number;
@@ -615,18 +616,39 @@ export async function smartSyncWithGoogleCloud(
     );
   }
 
+  // 取得本次同步後雲端試算表的最新 modifiedTime，作為日後自動檢查是否不同步的基準
+  const cloudModifiedTime = await fetchRemoteSpreadsheetModifiedTime(spreadsheetId).catch(
+    () => new Date().toISOString()
+  );
+
   return {
     mergedChecks: finalChecks,
     spreadsheetId,
     driveRootFolderId,
     qrCardFileId,
     qrCardUrl,
+    cloudModifiedTime: cloudModifiedTime ?? new Date().toISOString(),
     uploadedPhotosCount,
     pulledNewCount: mergeResult.pulledNewCount,
     pushedLocalNewerCount: mergeResult.pushedLocalNewerCount,
     removedCount: mergeResult.removedCount,
     verifiedActiveRows
   };
+}
+
+/**
+ * 輕量檢查 Google 試算表最後修改時間（僅查詢單一欄位 modifiedTime），
+ * 讓手機端自動偵測「另一台手機是否已更新雲端資料」，並在頂部主動跳出警示！
+ */
+export async function fetchRemoteSpreadsheetModifiedTime(
+  spreadsheetId: string
+): Promise<string | null> {
+  if (!spreadsheetId || !isDeviceOnline() || !isGoogleSignedIn()) return null;
+  const res = await googleFetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(spreadsheetId)}?fields=modifiedTime`
+  );
+  const json = await res.json();
+  return typeof json.modifiedTime === 'string' ? json.modifiedTime : null;
 }
 
 /**

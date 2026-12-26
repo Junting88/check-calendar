@@ -36,10 +36,44 @@ export function formatRocDate(isoDate: string): string {
 }
 
 /**
- * 將民國日期字串（例如 "115/12/31"、"115.1.9"、"115年12月31日"）轉換為西元 YYYY-MM-DD
+ * 將台灣支票／存根常見的特殊月份寫法（「元月」「正月」「臘月」「壹月」「十二月」等）
+ * 與中文數字正規化為阿拉伯數字，方便後續日期解析。
+ */
+export function normalizeTaiwanDateText(raw: string): string {
+  let text = raw.trim();
+  // 台灣習慣：元月／正月 = 1 月，臘月 = 12 月
+  text = text
+    .replace(/元\s*月/g, '1月')
+    .replace(/正\s*月/g, '1月')
+    .replace(/臘\s*月/g, '12月')
+    .replace(/腊\s*月/g, '12月');
+
+  // 處理常見中文月份（例如 十二月、拾壹月、壹月、九月）
+  const cnMonthMap: Array<[RegExp, string]> = [
+    [/(?:十二|拾貳|拾二)\s*月/g, '12月'],
+    [/(?:十一|拾壹|拾一)\s*月/g, '11月'],
+    [/(?:十|拾)\s*月/g, '10月'],
+    [/(?:九|玖)\s*月/g, '9月'],
+    [/(?:八|捌)\s*月/g, '8月'],
+    [/(?:七|柒)\s*月/g, '7月'],
+    [/(?:六|陸)\s*月/g, '6月'],
+    [/(?:五|伍)\s*月/g, '5月'],
+    [/(?:四|肆)\s*月/g, '4月'],
+    [/(?:三|參)\s*月/g, '3月'],
+    [/(?:二|貳)\s*月/g, '2月'],
+    [/(?:一|壹)\s*月/g, '1月']
+  ];
+  for (const [pattern, rep] of cnMonthMap) {
+    text = text.replace(pattern, rep);
+  }
+  return text;
+}
+
+/**
+ * 將民國日期字串（例如 "115/12/31"、"116年元月9日"、"116.1.9"）轉換為西元 YYYY-MM-DD
  */
 export function parseRocToIsoDate(input: string): string | null {
-  const trimmed = input.trim();
+  const trimmed = normalizeTaiwanDateText(input);
   if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
 
   const match = trimmed.match(/(\d{2,4})\D+(\d{1,2})\D+(\d{1,2})/);
@@ -57,17 +91,18 @@ export function parseRocToIsoDate(input: string): string | null {
 }
 
 /**
- * 台灣支票存根常簡寫到期日為「月/日」（例如 1/31、2.15，未重複寫民國年份）。
+ * 台灣支票存根常簡寫到期日為「月/日」（例如 1/31、元月31日、2.15，未重複寫民國年份）。
  * 依參考開票日（或今日）自動推算正確西元年（若簡寫月日早於開票日，自動順延至隔年）。
  */
 export function inferDueDateFromShortMonthDay(
   shortText: string,
   referenceIsoDate?: string
 ): string | null {
-  const full = parseRocToIsoDate(shortText);
+  const normalized = normalizeTaiwanDateText(shortText);
+  const full = parseRocToIsoDate(normalized);
   if (full) return full;
 
-  const match = shortText.trim().match(/^(\d{1,2})\s*[/.月\-]\s*(\d{1,2})日?$/);
+  const match = normalized.match(/^(\d{1,2})\s*[/.月\-]\s*(\d{1,2})日?$/);
   if (!match) return null;
   const month = Number(match[1]);
   const day = Number(match[2]);
@@ -79,7 +114,7 @@ export function inferDueDateFromShortMonthDay(
   const [refY, refM, refD] = ref.split('-').map(Number);
 
   let targetYear = refY;
-  // 若存根到期月/日小於開票月/日（例如 12/26 開票、到期寫 1/31），自動順延到隔年
+  // 若存根到期月/日小於開票月/日（例如 12/26 開票、到期寫元月31日），自動順延到隔年
   if (month < refM || (month === refM && day < refD)) {
     targetYear = refY + 1;
   }

@@ -35,6 +35,7 @@ export interface AppSettings {
   photoMaxWidth: number; // 預設 1600
   photoQuality: number; // 預設 0.78
   lastSyncedAt?: string;
+  lastCloudModifiedTime?: string; // 雲端試算表最後修改 ISO 時間，供自動比對雙端是否不同步
   googleUserEmail?: string;
 }
 
