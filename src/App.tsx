@@ -18,9 +18,10 @@ import {
   saveChecksBulk,
   saveSettings
 } from './services/storage';
-import { getTodayISO } from './utils/format';
+import { formatCurrency, getTodayISO } from './utils/format';
 import { isDeviceOnline } from './services/syncEngine';
 import { normalizeTransferPayload } from './utils/cryptoTransfer';
+import { fetchDrivePhotoDataUrl } from './services/googleCloud';
 import { CalendarTab } from './components/CalendarTab';
 import { BatchRemitTab } from './components/BatchRemitTab';
 import { StatsTab } from './components/StatsTab';
@@ -28,7 +29,7 @@ import { SettingsTab } from './components/SettingsTab';
 import { CheckFormModal } from './components/CheckFormModal';
 import { PhotoViewerModal } from './components/PhotoViewerModal';
 
-export const APP_VERSION = 'v1.7';
+export const APP_VERSION = 'v1.8';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('calendar');
@@ -58,8 +59,55 @@ export default function App() {
   const [editingCheck, setEditingCheck] = useState<CheckRecord | null>(null);
   const [formDefaultDate, setFormDefaultDate] = useState<string>(getTodayISO());
 
-  // 照片大圖預覽狀態
-  const [viewerPhoto, setViewerPhoto] = useState<{ url: string; title: string } | null>(null);
+  // 照片大圖預覽狀態（支援本機原圖 ＋ App 內直接載入 Google 雲端原圖，徹底修復 iPhone 跳首頁問題！）
+  const [viewerState, setViewerState] = useState<{
+    check: CheckRecord;
+    photoUrl?: string;
+    title: string;
+    loading: boolean;
+    errorMsg?: string;
+  } | null>(null);
+
+  async function handleViewPhoto(check: CheckRecord) {
+    const title = `${check.bankName}｜票號 ${check.checkNumber || '無'}｜${formatCurrency(check.amount)}`;
+
+    // 1. 本機已有照片直接秒開
+    if (check.photoDataUrl) {
+      setViewerState({ check, photoUrl: check.photoDataUrl, title, loading: false });
+      return;
+    }
+
+    // 2. 沒有本機快取但有雲端 Drive ID → 直接在 App 內透過 Google Drive API 下載原圖並快取至本機！
+    if (check.driveFileId) {
+      setViewerState({ check, title, loading: true });
+      try {
+        const dataUrl = await fetchDrivePhotoDataUrl(check.driveFileId, settings.googleClientId);
+        // 自動快取至本機 IndexedDB，下次秒開且離線也能看！
+        const cached: CheckRecord = { ...check, photoDataUrl: dataUrl };
+        await saveCheck(cached);
+        setChecks((prev) => prev.map((c) => (c.id === cached.id ? cached : c)));
+        setViewerState({ check: cached, photoUrl: dataUrl, title, loading: false });
+      } catch (err) {
+        setViewerState({
+          check,
+          title,
+          loading: false,
+          errorMsg: err instanceof Error ? err.message : '載入雲端原圖失敗'
+        });
+      }
+      return;
+    }
+
+    // 3. 若只有 driveFileUrl
+    if (check.driveFileUrl) {
+      setViewerState({
+        check,
+        title,
+        loading: false,
+        errorMsg: '此筆照片僅有外部連結，請點下方按鈕於瀏覽器開啟。'
+      });
+    }
+  }
 
   useEffect(() => {
     loadAllChecks()
@@ -354,7 +402,7 @@ export default function App() {
                 onToggleRemitted={handleToggleRemitted}
                 onEditCheck={openEditCheckModal}
                 onDeleteCheck={handleDeleteCheck}
-                onViewPhoto={(url, title) => setViewerPhoto({ url, title })}
+                onViewPhoto={handleViewPhoto}
               />
             )}
 
@@ -365,7 +413,7 @@ export default function App() {
                 onToggleRemitted={handleToggleRemitted}
                 onEditCheck={openEditCheckModal}
                 onDeleteCheck={handleDeleteCheck}
-                onViewPhoto={(url, title) => setViewerPhoto({ url, title })}
+                onViewPhoto={handleViewPhoto}
               />
             )}
 
@@ -375,7 +423,7 @@ export default function App() {
                 onToggleRemitted={handleToggleRemitted}
                 onEditCheck={openEditCheckModal}
                 onDeleteCheck={handleDeleteCheck}
-                onViewPhoto={(url, title) => setViewerPhoto({ url, title })}
+                onViewPhoto={handleViewPhoto}
               />
             )}
 
@@ -476,12 +524,16 @@ export default function App() {
         />
       )}
 
-      {/* 支票照片全螢幕放大檢視 */}
-      {viewerPhoto && (
+      {/* 支票照片全螢幕放大檢視（支援雲端原圖直接於 App 內載入＋自動快取，不跳出 iPhone App！） */}
+      {viewerState && (
         <PhotoViewerModal
-          photoUrl={viewerPhoto.url}
-          title={viewerPhoto.title}
-          onClose={() => setViewerPhoto(null)}
+          photoUrl={viewerState.photoUrl}
+          title={viewerState.title}
+          loading={viewerState.loading}
+          errorMsg={viewerState.errorMsg}
+          externalUrl={viewerState.check.driveFileUrl}
+          onRetry={() => handleViewPhoto(viewerState.check)}
+          onClose={() => setViewerState(null)}
         />
       )}
     </div>

@@ -11,7 +11,6 @@
   }
 }
 
-/* 隱藏水平滾動條但保留滑動能力 */
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
@@ -20,50 +19,108 @@
   scrollbar-width: none;
 }
 
-/* iOS 安全區域底部補白 */
 .pb-safe {
   padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
 }
 
-/* 月曆生動微動畫（輕量 GPU 加速，順暢省電） */
+/* 月曆背景與日期生動微動畫 */
 @keyframes floatSlow {
   0%, 100% {
     transform: translateY(0px) translateX(0px);
   }
   50% {
-    transform: translateY(-6px) translateX(4px);
+    transform: translateY(-7px) translateX(5px);
+  }
+}
+
+@keyframes waveSway {
+  0%, 100% {
+    transform: translateX(0px) translateY(0px);
+  }
+  50% {
+    transform: translateX(-8px) translateY(-3px);
+  }
+}
+
+/* 超有感 Q 彈果凍點擊動畫 */
+@keyframes jellyPop {
+  0% {
+    transform: scale(0.72);
+  }
+  35% {
+    transform: scale(1.22, 0.88);
+  }
+  60% {
+    transform: scale(0.92, 1.1);
+  }
+  80% {
+    transform: scale(1.05, 0.97);
+  }
+  100% {
+    transform: scale(1, 1);
+  }
+}
+
+/* 點選日期擴散光圈漣漪 */
+@keyframes tapRipple {
+  0% {
+    transform: scale(0.6);
+    opacity: 0.85;
+  }
+  100% {
+    transform: scale(1.42);
+    opacity: 0;
+  }
+}
+
+/* 點選日期彈出閃耀小星星 */
+@keyframes sparkleBurst {
+  0% {
+    transform: translate(0, 4px) scale(0.3) rotate(-25deg);
+    opacity: 0;
+  }
+  45% {
+    transform: translate(2px, -8px) scale(1.25) rotate(12deg);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(4px, -15px) scale(0.7) rotate(28deg);
+    opacity: 0;
   }
 }
 
 @keyframes popBounce {
   0% {
-    transform: scale(0.86);
+    transform: scale(0.88);
+    opacity: 0.6;
   }
-  60% {
-    transform: scale(1.08);
+  65% {
+    transform: scale(1.04);
+    opacity: 1;
   }
   100% {
     transform: scale(1);
+    opacity: 1;
   }
 }
 
 @keyframes softGlow {
   0%, 100% {
-    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.35);
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.42);
   }
   50% {
-    box-shadow: 0 0 0 6px rgba(37, 99, 235, 0);
+    box-shadow: 0 0 0 7px rgba(37, 99, 235, 0);
   }
 }
 
 @keyframes twinkle {
   0%, 100% {
-    opacity: 0.65;
-    transform: scale(0.92) rotate(0deg);
+    opacity: 0.55;
+    transform: scale(0.9) rotate(0deg);
   }
   50% {
     opacity: 1;
-    transform: scale(1.15) rotate(12deg);
+    transform: scale(1.2) rotate(15deg);
   }
 }
 
@@ -72,12 +129,28 @@
     transform: translateY(0px);
   }
   50% {
-    transform: translateY(-2px);
+    transform: translateY(-2.5px);
   }
 }
 
 .animate-float-slow {
-  animation: floatSlow 6s ease-in-out infinite;
+  animation: floatSlow 5.5s ease-in-out infinite;
+}
+
+.animate-wave-sway {
+  animation: waveSway 4.8s ease-in-out infinite;
+}
+
+.animate-jelly-pop {
+  animation: jellyPop 0.52s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.animate-tap-ripple {
+  animation: tapRipple 0.55s ease-out forwards;
+}
+
+.animate-sparkle-burst {
+  animation: sparkleBurst 0.65s ease-out forwards;
 }
 
 .animate-pop-bounce {
@@ -85,13 +158,13 @@
 }
 
 .animate-soft-glow {
-  animation: softGlow 2.4s ease-in-out infinite;
+  animation: softGlow 2.2s ease-in-out infinite;
 }
 
 .animate-twinkle {
-  animation: twinkle 2.8s ease-in-out infinite;
+  animation: twinkle 2.4s ease-in-out infinite;
 }
 
 .animate-gentle-bob {
-  animation: gentleBob 2.2s ease-in-out infinite;
+  animation: gentleBob 2s ease-in-out infinite;
 }

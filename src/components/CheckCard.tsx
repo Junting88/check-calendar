@@ -1,4 +1,4 @@
-import { Building2, CheckCircle2, Circle, Edit3, ExternalLink, Image as ImageIcon, Trash2, User } from 'lucide-react';
+import { Building2, CheckCircle2, Circle, Cloud, Edit3, Image as ImageIcon, Trash2, User } from 'lucide-react';
 import type { CheckRecord } from '../types';
 import { formatCurrency, formatRocDate, getTodayISO } from '../utils/format';
 
@@ -7,7 +7,7 @@ interface CheckCardProps {
   onToggleRemitted: (check: CheckRecord) => void;
   onEdit: (check: CheckRecord) => void;
   onDelete: (check: CheckRecord) => void;
-  onViewPhoto: (photoUrl: string, title: string) => void;
+  onViewPhoto: (check: CheckRecord) => void;
   selectable?: boolean;
   selected?: boolean;
   onToggleSelect?: (id: string) => void;
@@ -145,27 +145,21 @@ export function CheckCard({
               {check.photoDataUrl ? (
                 <button
                   type="button"
-                  onClick={() =>
-                    onViewPhoto(
-                      check.photoDataUrl!,
-                      `${check.bankName}｜票號 ${check.checkNumber}｜${formatCurrency(check.amount)}`
-                    )
-                  }
+                  onClick={() => onViewPhoto(check)}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
                 >
                   <ImageIcon className="h-3.5 w-3.5 text-blue-600" />
                   查看支票照片
                 </button>
-              ) : check.driveFileUrl ? (
-                <a
-                  href={check.driveFileUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-50"
+              ) : check.driveFileId || check.driveFileUrl ? (
+                <button
+                  type="button"
+                  onClick={() => onViewPhoto(check)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50/70 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100"
                 >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  雲端原圖
-                </a>
+                  <Cloud className="h-3.5 w-3.5" />
+                  查看雲端原圖
+                </button>
               ) : (
                 <span className="text-[11px] text-slate-400">無附照片</span>
               )}

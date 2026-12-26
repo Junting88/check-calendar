@@ -10,7 +10,7 @@ interface StatsTabProps {
   onToggleRemitted: (check: CheckRecord) => void;
   onEditCheck: (check: CheckRecord) => void;
   onDeleteCheck: (check: CheckRecord) => void;
-  onViewPhoto: (url: string, title: string) => void;
+  onViewPhoto: (check: CheckRecord) => void;
 }
 
 function getMonthRange(offsetMonths = 0): { start: string; end: string } {

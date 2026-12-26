@@ -624,3 +624,31 @@ export async function smartSyncWithGoogleCloud(
     verifiedActiveRows
   };
 }
+
+/**
+ * 直接在 App 內部向 Google Drive API 載入支票原圖並轉為 Data URL：
+ * 徹底解決 iPhone 桌面 PWA 點外部連結看圖會跳出並重整回首頁的問題！
+ */
+export async function fetchDrivePhotoDataUrl(
+  fileId: string,
+  clientId: string
+): Promise<string> {
+  assertOnline();
+  if (!isGoogleSignedIn()) {
+    if (!clientId.trim()) {
+      throw new Error('請先在「雲端與設定」填入 Google Client ID 並連結帳號，即可於 App 內直接開啟雲端原圖。');
+    }
+    await signInGoogle(clientId.trim());
+  }
+
+  const res = await googleFetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`
+  );
+  const blob = await res.blob();
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error('讀取雲端支票圖片失敗'));
+    reader.readAsDataURL(blob);
+  });
+}

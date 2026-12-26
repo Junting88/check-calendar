@@ -1,8 +1,10 @@
 import type { AppSettings, CheckRecord } from '../types';
 
 const DB_NAME = 'check_calendar_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'checks';
+const KV_STORE_NAME = 'kv';
+const CUSTOM_BG_KEY = 'calendar_custom_bg';
 const SETTINGS_KEY = 'check_calendar_settings_v1';
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -21,6 +23,9 @@ function openDb(): Promise<IDBDatabase> {
       const db = request.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(KV_STORE_NAME)) {
+        db.createObjectStore(KV_STORE_NAME);
       }
     };
     request.onsuccess = () => resolve(request.result);
@@ -81,6 +86,32 @@ export async function clearAllChecks(): Promise<void> {
     tx.objectStore(STORE_NAME).clear();
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error ?? new Error('清除支票資料失敗'));
+  });
+}
+
+export async function loadCustomCalendarBg(): Promise<string | null> {
+  try {
+    const db = await openDb();
+    return await new Promise<string | null>((resolve, reject) => {
+      const tx = db.transaction(KV_STORE_NAME, 'readonly');
+      const req = tx.objectStore(KV_STORE_NAME).get(CUSTOM_BG_KEY);
+      req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : null);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCustomCalendarBg(dataUrl: string | null): Promise<void> {
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(KV_STORE_NAME, 'readwrite');
+    const store = tx.objectStore(KV_STORE_NAME);
+    if (dataUrl) store.put(dataUrl, CUSTOM_BG_KEY);
+    else store.delete(CUSTOM_BG_KEY);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('儲存自訂月曆背景失敗'));
   });
 }
 
