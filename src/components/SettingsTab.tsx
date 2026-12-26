@@ -387,6 +387,27 @@ export function SettingsTab({
     }
   }
 
+  async function handleForceUpdateApp() {
+    if (!isOnline) {
+      setStatusMessage({ type: 'err', text: '目前無網路訊號，請連上網路後再更新 App 版本。' });
+      return;
+    }
+    try {
+      // 僅清除程式快取，絕對不會動到本機 IndexedDB 支票與 localStorage 設定
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+      }
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+      window.location.reload();
+    } catch {
+      window.location.reload();
+    }
+  }
+
   return (
     <div className="space-y-4 pb-10">
       {/* 連線狀態與資安防護徽章 */}
@@ -404,9 +425,20 @@ export function SettingsTab({
             </>
           )}
         </div>
-        <div className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600">
-          <ShieldCheck className="h-3.5 w-3.5 text-blue-600" />
-          CSP 防惡意植入已啟用
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={!isOnline}
+            onClick={handleForceUpdateApp}
+            className="inline-flex items-center gap-1 rounded-full border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-40"
+          >
+            <RefreshCw className="h-3 w-3" />
+            更新至最新版 (v1.5)
+          </button>
+          <div className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600">
+            <ShieldCheck className="h-3.5 w-3.5 text-blue-600" />
+            CSP 防惡意植入
+          </div>
         </div>
       </div>
 

@@ -46,6 +46,11 @@ export default defineConfig(({ mode }) => {
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg'],
+        workbox: {
+          skipWaiting: true,
+          clientsClaim: true,
+          cleanupOutdatedCaches: true
+        },
         manifest: {
           name: '票曆 CheckCalendar — 支票日曆管理系統',
           short_name: '票曆',

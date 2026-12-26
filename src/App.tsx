@@ -28,6 +28,8 @@ import { SettingsTab } from './components/SettingsTab';
 import { CheckFormModal } from './components/CheckFormModal';
 import { PhotoViewerModal } from './components/PhotoViewerModal';
 
+export const APP_VERSION = 'v1.5';
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('calendar');
   const [checks, setChecks] = useState<CheckRecord[]>([]);
@@ -266,7 +268,7 @@ export default function App() {
               <h1 className="text-base font-bold leading-tight tracking-tight">
                 票曆 <span className="font-normal text-blue-200 text-xs">CheckCalendar</span>
               </h1>
-              <p className="text-[11px] text-blue-200/90">個人支票日曆與甲存管理</p>
+              <p className="text-[11px] text-blue-200/90">個人支票日曆與甲存管理 · {APP_VERSION}</p>
             </div>
           </div>
 
