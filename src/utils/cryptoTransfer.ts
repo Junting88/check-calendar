@@ -52,6 +52,52 @@ async function deriveAesKey(passphrase: string, salt: Uint8Array): Promise<Crypt
 }
 
 /**
+ * 清理並標準化使用者貼上或掃描到的換機加密字串（高容錯防呆）：
+ * - 自動去除 iPhone / LINE 複製夾帶的空白與換行
+ * - 支援直接貼整段換機網址（https://.../#transfer=CC1:...）
+ * - 支援全形冒號「：」與小寫「cc1:」
+ * - 支援使用者漏複製「CC1:」前綴、只貼後面 Base64 密文的情況
+ */
+export function normalizeTransferPayload(rawInput: string): string {
+  let text = rawInput.trim();
+  if (!text) return '';
+
+  // 若貼入的是完整換機連結（含 #transfer=...），自動取出密文本體
+  const hashMatch = text.match(/[#?&]transfer=([^\s&]+)/i);
+  if (hashMatch && hashMatch[1]) {
+    try {
+      text = decodeURIComponent(hashMatch[1]);
+    } catch {
+      text = hashMatch[1];
+    }
+  }
+
+  // 移除所有空白與換行、將全形冒號轉為半形
+  text = text.replace(/\s+/g, '').replace(/：/g, ':');
+
+  // 統一前綴大小寫（cc1: -> CC1:）
+  if (/^cc1:/i.test(text)) {
+    return `${PAYLOAD_PREFIX}${text.slice(4)}`;
+  }
+
+  // 若使用者漏複製「CC1:」前綴，只貼了純 Base64 密文本體，自動補回前綴嘗試解密
+  if (/^[A-Za-z0-9+/=_-]{40,}$/.test(text)) {
+    const standardBase64 = text.replace(/-/g, '+').replace(/_/g, '/');
+    return `${PAYLOAD_PREFIX}${standardBase64}`;
+  }
+
+  return text;
+}
+
+/**
+ * 產生安全換機連結（使用 URL #hash，瀏覽器標準絕不會將 # 後內容傳送到伺服器，且本體已為 AES-256-GCM 密文）
+ */
+export function buildTransferLink(appUrl: string, encryptedPayload: string): string {
+  const base = appUrl.split('#')[0];
+  return `${base}#transfer=${encodeURIComponent(encryptedPayload)}`;
+}
+
+/**
  * 使用瀏覽器原生 Web Crypto API (PBKDF2 + AES-256-GCM) 將換機設定在本機離線加密。
  * 即使 QR Code 被旁人拍到，沒有臨時轉移密碼也完全無法還原任何金鑰。
  */
@@ -92,9 +138,11 @@ export async function decryptTransferConfig(
   encryptedPayload: string,
   passphrase: string
 ): Promise<TransferableConfig> {
-  const cleaned = encryptedPayload.trim();
+  const cleaned = normalizeTransferPayload(encryptedPayload);
   if (!cleaned.startsWith(PAYLOAD_PREFIX)) {
-    throw new Error('換機加密碼格式不正確（必須以 CC1: 開頭）');
+    throw new Error(
+      '換機加密碼格式不正確：請確認已完整複製「CC1:」開頭的整段加密字串（數字 1，不是英文字母），或直接用相機掃描舊機的加密 QR Code。'
+    );
   }
   const trimmedPass = passphrase.trim();
   if (!trimmedPass) {
@@ -105,11 +153,11 @@ export async function decryptTransferConfig(
   try {
     combined = fromBase64(cleaned.slice(PAYLOAD_PREFIX.length));
   } catch {
-    throw new Error('換機加密碼損毀或不完整，請重新複製或掃描');
+    throw new Error('換機加密碼不完整或含有多餘文字，請重新複製整段 CC1:... 字串（不要手打）');
   }
 
   if (combined.length <= SALT_BYTES + IV_BYTES + 16) {
-    throw new Error('換機加密碼資料長度不足，請確認是否完整貼上');
+    throw new Error('換機加密碼長度不足（可能只複製到一部分），請點「複製加密字串」重新貼上');
   }
 
   const salt = combined.slice(0, SALT_BYTES);
@@ -135,6 +183,6 @@ export async function decryptTransferConfig(
         typeof parsed.googleDriveRootFolderId === 'string' ? parsed.googleDriveRootFolderId : ''
     };
   } catch {
-    throw new Error('解密失敗：臨時轉移密碼錯誤，或加密內容已遭修改');
+    throw new Error('解密失敗：臨時轉移密碼錯誤（請注意大小寫與空白），或加密字串沒有複製完整');
   }
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildTransferLink,
   decryptTransferConfig,
   encryptTransferConfig,
   type TransferableConfig
@@ -49,5 +50,21 @@ describe('AES-256-GCM 換機設定加密與防竄改驗證', () => {
 
   it('格式不正確或前綴錯誤的字串必須被防呆擋下', async () => {
     await expect(decryptTransferConfig('INVALID_DATA', 'RightPass888')).rejects.toThrow(/格式不正確/);
+  });
+
+  it('iPhone 貼上容錯：自動清除換行空白、全形冒號、小寫 cc1:、漏貼 CC1: 前綴、或整串換機連結', async () => {
+    const payload = await encryptTransferConfig(SAMPLE_CONFIG, 'IphonePass99');
+    const bodyOnly = payload.slice(4); // 模擬只複製到冒號後面、漏了 CC1:
+
+    // 1. 漏貼 CC1: 前綴
+    expect(await decryptTransferConfig(bodyOnly, 'IphonePass99')).toEqual(SAMPLE_CONFIG);
+
+    // 2. 小寫 cc1 + 全形冒號 + 中間被聊天軟體自動斷行和空白
+    const messy = `  cc1：\n${bodyOnly.slice(0, 20)} \n ${bodyOnly.slice(20)}  `;
+    expect(await decryptTransferConfig(messy, 'IphonePass99')).toEqual(SAMPLE_CONFIG);
+
+    // 3. 直接貼整串 #transfer= 換機連結
+    const link = buildTransferLink('https://junting88.github.io/check-calendar/', payload);
+    expect(await decryptTransferConfig(link, 'IphonePass99')).toEqual(SAMPLE_CONFIG);
   });
 });

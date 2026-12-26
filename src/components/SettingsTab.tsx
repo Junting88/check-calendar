@@ -34,6 +34,7 @@ import {
   OFFICIAL_APP_URL
 } from '../utils/qrCard';
 import {
+  buildTransferLink,
   decryptTransferConfig,
   encryptTransferConfig
 } from '../utils/cryptoTransfer';
@@ -43,6 +44,8 @@ interface SettingsTabProps {
   settings: AppSettings;
   isOnline: boolean;
   pendingSyncCount: number;
+  incomingTransferPayload?: string;
+  onClearIncomingTransfer?: () => void;
   onUpdateSettings: (next: AppSettings) => void;
   onCheckpointCheck: (updated: CheckRecord) => Promise<void>;
   onReplaceAllChecks: (next: CheckRecord[]) => Promise<void>;
@@ -56,6 +59,8 @@ export function SettingsTab({
   settings,
   isOnline,
   pendingSyncCount,
+  incomingTransferPayload,
+  onClearIncomingTransfer,
   onUpdateSettings,
   onCheckpointCheck,
   onReplaceAllChecks,
@@ -88,10 +93,25 @@ export function SettingsTab({
   // AES-256 加密換機轉移狀態
   const [exportPass, setExportPass] = useState<string>('');
   const [encryptedPayload, setEncryptedPayload] = useState<string>('');
+  const [encryptedLink, setEncryptedLink] = useState<string>('');
   const [encryptedQrUrl, setEncryptedQrUrl] = useState<string>('');
-  const [importPayload, setImportPayload] = useState<string>('');
+  const [importPayload, setImportPayload] = useState<string>(incomingTransferPayload ?? '');
   const [importPass, setImportPass] = useState<string>('');
   const [cryptoBusy, setCryptoBusy] = useState<boolean>(false);
+  const decryptSectionRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (incomingTransferPayload) {
+      setImportPayload(incomingTransferPayload);
+      setStatusMessage({
+        type: 'ok',
+        text: '已從 QR Code 自動帶入加密設定！請在下方輸入你設定的臨時轉移密碼，按「本機解密並套用設定」即可完成。'
+      });
+      setTimeout(() => {
+        decryptSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 150);
+    }
+  }, [incomingTransferPayload]);
 
   useEffect(() => {
     generateOfflineQrDataUrl(OFFICIAL_APP_URL, 260)
@@ -267,12 +287,15 @@ export function SettingsTab({
         },
         exportPass
       );
-      const qr = await generateOfflineQrDataUrl(payload, 260);
+      // 將加密碼包成 #transfer= 連結，讓 iPhone / Android 相機一掃直接打開 App 自動填好欄位（# 後不傳給伺服器）
+      const transferLink = buildTransferLink(OFFICIAL_APP_URL, payload);
+      const qr = await generateOfflineQrDataUrl(transferLink, 280);
       setEncryptedPayload(payload);
+      setEncryptedLink(transferLink);
       setEncryptedQrUrl(qr);
       setStatusMessage({
         type: 'ok',
-        text: '已使用 AES-256-GCM 軍規加密產生轉移碼！即使圖片被拍到，沒有你的臨時密碼也完全解不開。'
+        text: '已使用 AES-256-GCM 軍規加密產生換機 QR Code！用 iPhone / Android 相機直接掃描即可自動帶入，只需輸入臨時密碼就完成還原。'
       });
     } catch (err) {
       setStatusMessage({
@@ -302,9 +325,10 @@ export function SettingsTab({
       });
       setImportPayload('');
       setImportPass('');
+      onClearIncomingTransfer?.();
       setStatusMessage({
         type: 'ok',
-        text: '設定解密還原成功！現在只要點「智慧雙向同步」登入 Google 帳號即可拉回全部支票。'
+        text: '設定解密還原成功！現在只要點上方的「智慧雙向同步並驗證」登入 Google 帳號即可拉回全部支票。'
       });
     } catch (err) {
       setStatusMessage({
@@ -640,38 +664,61 @@ export function SettingsTab({
                 <img
                   src={encryptedQrUrl}
                   alt="AES-256 加密設定轉移碼"
-                  className="mx-auto h-36 w-36 rounded-lg border border-slate-200 bg-white p-1"
+                  className="mx-auto h-40 w-40 rounded-lg border border-slate-200 bg-white p-1"
                 />
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(encryptedPayload);
-                    setStatusMessage({ type: 'ok', text: '已複製 AES-256 加密設定字串。' });
-                  }}
-                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:underline"
-                >
-                  <Copy className="h-3 w-3" />
-                  複製加密字串（CC1:...）
-                </button>
+                <p className="text-[11px] text-slate-500">
+                  用 iPhone / Android 相機直接掃描此 QR Code，會自動開啟並填好加密碼！
+                </p>
+                <div className="flex flex-wrap justify-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(encryptedLink);
+                      setStatusMessage({ type: 'ok', text: '已複製一鍵加密換機連結（點開即自動帶入）。' });
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100"
+                  >
+                    <Copy className="h-3 w-3" />
+                    複製一鍵換機連結
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(encryptedPayload);
+                      setStatusMessage({ type: 'ok', text: '已複製純加密字串（CC1:...，開頭是數字 1）。' });
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    <Copy className="h-3 w-3" />
+                    複製純加密字串
+                  </button>
+                </div>
               </div>
             )}
           </div>
 
           {/* 新手機：解密匯入 */}
-          <div className="rounded-2xl border border-slate-200 p-3.5 space-y-2.5">
+          <div
+            ref={decryptSectionRef}
+            className={`rounded-2xl border p-3.5 space-y-2.5 transition-all ${
+              incomingTransferPayload
+                ? 'border-emerald-400 bg-emerald-50/40 ring-2 ring-emerald-100'
+                : 'border-slate-200'
+            }`}
+          >
             <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
               <Unlock className="h-3.5 w-3.5 text-emerald-600" />
               新手機：解密還原設定
             </div>
             <p className="text-[11px] leading-relaxed text-slate-500">
-              掃描舊手機加密 QR Code 或貼上 <code className="rounded bg-slate-100 px-1">CC1:...</code> 字串，輸入同一組臨時密碼即還原。
+              直接掃描舊機 QR Code 自動帶入，或貼上整段 <code className="rounded bg-slate-100 px-1">CC1:...</code>（數字 1）字串／換機連結，再輸入臨時密碼即可還原。
             </p>
             <textarea
               rows={2}
               value={importPayload}
               onChange={(e) => setImportPayload(e.target.value)}
-              placeholder="貼上加密字串（CC1:...）"
-              className="w-full rounded-xl border border-slate-300 px-3 py-1.5 font-mono text-[11px] text-slate-900"
+              placeholder="自動帶入，或貼上 CC1:... 加密字串／換機連結"
+              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 font-mono text-[11px] text-slate-900"
             />
             <input
               type="password"

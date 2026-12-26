@@ -20,6 +20,7 @@ import {
 } from './services/storage';
 import { getTodayISO } from './utils/format';
 import { isDeviceOnline } from './services/syncEngine';
+import { normalizeTransferPayload } from './utils/cryptoTransfer';
 import { CalendarTab } from './components/CalendarTab';
 import { BatchRemitTab } from './components/BatchRemitTab';
 import { StatsTab } from './components/StatsTab';
@@ -34,6 +35,21 @@ export default function App() {
   const [selectedDate, setSelectedDate] = useState<string>(() => getTodayISO());
   const [loading, setLoading] = useState<boolean>(true);
   const [isOnline, setIsOnline] = useState<boolean>(() => isDeviceOnline());
+  const [incomingTransferPayload, setIncomingTransferPayload] = useState<string>('');
+
+  // 偵測新手機掃描加密換機 QR Code 開啟的 #transfer=...，自動跳轉設定頁填入並立刻清乾淨網址列
+  useEffect(() => {
+    const hash = window.location.hash;
+    if (hash && hash.includes('transfer=')) {
+      const normalized = normalizeTransferPayload(hash);
+      if (normalized) {
+        setIncomingTransferPayload(normalized);
+        setActiveTab('settings');
+        // 立刻從網址列移除 hash，避免留在瀏覽紀錄裡
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+    }
+  }, []);
 
   // 新增／編輯表單狀態
   const [formOpen, setFormOpen] = useState<boolean>(false);
@@ -367,6 +383,8 @@ export default function App() {
                 settings={settings}
                 isOnline={isOnline}
                 pendingSyncCount={pendingSyncCount}
+                incomingTransferPayload={incomingTransferPayload}
+                onClearIncomingTransfer={() => setIncomingTransferPayload('')}
                 onUpdateSettings={handleUpdateSettings}
                 onCheckpointCheck={handleCheckpointCheck}
                 onReplaceAllChecks={handleReplaceAllChecks}
