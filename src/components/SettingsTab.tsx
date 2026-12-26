@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  Camera,
   CheckCircle2,
   Cloud,
   Copy,
@@ -21,6 +22,7 @@ import {
   WifiOff
 } from 'lucide-react';
 import type { AppSettings, CheckRecord, SyncProgress } from '../types';
+import { QrScannerModal } from './QrScannerModal';
 import {
   isGoogleSignedIn,
   signInGoogle,
@@ -36,7 +38,8 @@ import {
 import {
   buildTransferLink,
   decryptTransferConfig,
-  encryptTransferConfig
+  encryptTransferConfig,
+  normalizeTransferPayload
 } from '../utils/cryptoTransfer';
 
 interface SettingsTabProps {
@@ -98,7 +101,9 @@ export function SettingsTab({
   const [importPayload, setImportPayload] = useState<string>(incomingTransferPayload ?? '');
   const [importPass, setImportPass] = useState<string>('');
   const [cryptoBusy, setCryptoBusy] = useState<boolean>(false);
+  const [qrScannerOpen, setQrScannerOpen] = useState<boolean>(false);
   const decryptSectionRef = useRef<HTMLDivElement>(null);
+  const importPassInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (incomingTransferPayload) {
@@ -433,7 +438,7 @@ export function SettingsTab({
             className="inline-flex items-center gap-1 rounded-full border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-40"
           >
             <RefreshCw className="h-3 w-3" />
-            更新至最新版 (v1.5)
+            更新至最新版 (v1.6)
           </button>
           <div className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600">
             <ShieldCheck className="h-3.5 w-3.5 text-blue-600" />
@@ -743,21 +748,30 @@ export function SettingsTab({
               新手機：解密還原設定
             </div>
             <p className="text-[11px] leading-relaxed text-slate-500">
-              直接掃描舊機 QR Code 自動帶入，或貼上整段 <code className="rounded bg-slate-100 px-1">CC1:...</code>（數字 1）字串／換機連結，再輸入臨時密碼即可還原。
+              <strong>iPhone／Android 桌面 App 推薦直接按下方掃碼</strong>（全程留在桌面 App 不跳 Safari），免打字、免複製長字串！
             </p>
+            <button
+              type="button"
+              onClick={() => setQrScannerOpen(true)}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#1e3a5f] px-3 py-2.5 text-xs font-bold text-white shadow-xs hover:bg-[#162d4b]"
+            >
+              <Camera className="h-4 w-4" />
+              直接在 App 內掃描舊手機 QR Code
+            </button>
             <textarea
               rows={2}
               value={importPayload}
               onChange={(e) => setImportPayload(e.target.value)}
-              placeholder="自動帶入，或貼上 CC1:... 加密字串／換機連結"
+              placeholder="掃碼後會自動填入，也可手動貼上 CC1:... 或換機連結"
               className="w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 font-mono text-[11px] text-slate-900"
             />
             <input
+              ref={importPassInputRef}
               type="password"
               value={importPass}
               onChange={(e) => setImportPass(e.target.value)}
               placeholder="輸入舊手機設定的臨時密碼"
-              className="w-full rounded-xl border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900"
             />
             <button
               type="button"
@@ -950,6 +964,23 @@ export function SettingsTab({
           </button>
         </div>
       </section>
+
+      {/* App 內建離線 QR 掃描器彈窗 */}
+      {qrScannerOpen && (
+        <QrScannerModal
+          onDetected={(rawText) => {
+            const normalized = normalizeTransferPayload(rawText);
+            setImportPayload(normalized || rawText);
+            setQrScannerOpen(false);
+            setStatusMessage({
+              type: 'ok',
+              text: '掃描成功！已自動帶入加密設定，請直接輸入你的臨時密碼並點「本機解密並套用設定」。'
+            });
+            setTimeout(() => importPassInputRef.current?.focus(), 120);
+          }}
+          onClose={() => setQrScannerOpen(false)}
+        />
+      )}
     </div>
   );
 }

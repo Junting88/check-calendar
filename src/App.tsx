@@ -28,7 +28,7 @@ import { SettingsTab } from './components/SettingsTab';
 import { CheckFormModal } from './components/CheckFormModal';
 import { PhotoViewerModal } from './components/PhotoViewerModal';
 
-export const APP_VERSION = 'v1.5';
+export const APP_VERSION = 'v1.6';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('calendar');
