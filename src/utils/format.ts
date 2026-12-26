@@ -36,7 +36,7 @@ export function formatRocDate(isoDate: string): string {
 }
 
 /**
- * 將民國日期字串（例如 "115/12/31"、"115年12月31日"）轉換為西元 YYYY-MM-DD
+ * 將民國日期字串（例如 "115/12/31"、"115.1.9"、"115年12月31日"）轉換為西元 YYYY-MM-DD
  */
 export function parseRocToIsoDate(input: string): string | null {
   const trimmed = input.trim();
@@ -54,6 +54,37 @@ export function parseRocToIsoDate(input: string): string | null {
   if (month < 1 || month > 12 || day < 1 || day > 31) return null;
 
   return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+/**
+ * 台灣支票存根常簡寫到期日為「月/日」（例如 1/31、2.15，未重複寫民國年份）。
+ * 依參考開票日（或今日）自動推算正確西元年（若簡寫月日早於開票日，自動順延至隔年）。
+ */
+export function inferDueDateFromShortMonthDay(
+  shortText: string,
+  referenceIsoDate?: string
+): string | null {
+  const full = parseRocToIsoDate(shortText);
+  if (full) return full;
+
+  const match = shortText.trim().match(/^(\d{1,2})\s*[/.月\-]\s*(\d{1,2})日?$/);
+  if (!match) return null;
+  const month = Number(match[1]);
+  const day = Number(match[2]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+  const ref = referenceIsoDate && /^\d{4}-\d{2}-\d{2}$/.test(referenceIsoDate)
+    ? referenceIsoDate
+    : getTodayISO();
+  const [refY, refM, refD] = ref.split('-').map(Number);
+
+  let targetYear = refY;
+  // 若存根到期月/日小於開票月/日（例如 12/26 開票、到期寫 1/31），自動順延到隔年
+  if (month < refM || (month === refM && day < refD)) {
+    targetYear = refY + 1;
+  }
+
+  return `${targetYear}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 }
 
 /**

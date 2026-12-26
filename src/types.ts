@@ -46,8 +46,11 @@ export interface OcrResult {
   bankCode?: string;
   bankName?: string;
   payee?: string;
-  dueDate?: string; // YYYY-MM-DD
-  rawRocDate?: string; // 原始辨識到的民國日期，方便核對
+  dueDate?: string; // YYYY-MM-DD（應到日期／到期日）
+  rawRocDate?: string; // 原始辨識到的民國到期日，方便核對
+  issueDate?: string; // 存根上的開票日／發票日（僅供對照，不會誤當成到期日）
+  isStub?: boolean; // 是否為支票存根聯
+  dueDateMissingWarning?: string; // 若辨識不到應到日期，明確警告提醒手動填寫
   confidenceNote?: string;
 }
 

@@ -24,6 +24,7 @@ interface CheckFormModalProps {
   existingChecks: CheckRecord[];
   settings: AppSettings;
   onSave: (record: CheckRecord) => void;
+  onSwitchToBatch?: () => void;
   onClose: () => void;
 }
 
@@ -34,6 +35,7 @@ export function CheckFormModal({
   existingChecks,
   settings,
   onSave,
+  onSwitchToBatch,
   onClose
 }: CheckFormModalProps) {
   const isEditing = Boolean(initialRecord);
@@ -64,6 +66,7 @@ export function CheckFormModal({
   const [compressionInfo, setCompressionInfo] = useState<string>('');
   const [ocrLoading, setOcrLoading] = useState<boolean>(false);
   const [ocrInfo, setOcrInfo] = useState<OcrResult | null>(null);
+  const [multiDetectedCount, setMultiDetectedCount] = useState<number>(1);
   const [errorMsg, setErrorMsg] = useState<string>('');
 
   // 重複支票號碼即時檢查（排除已刪除紀錄）
@@ -95,9 +98,11 @@ export function CheckFormModal({
 
     setOcrLoading(true);
     setErrorMsg('');
+    setMultiDetectedCount(1);
     try {
-      const result = await recognizeCheckWithGemini(dataUrl, settings.geminiApiKey);
-      applyOcrResult(result);
+      const { first, totalDetected } = await recognizeCheckWithGemini(dataUrl, settings.geminiApiKey);
+      setMultiDetectedCount(totalDetected);
+      applyOcrResult(first);
     } catch (err) {
       setErrorMsg(formatNetworkError(err));
     } finally {
@@ -131,12 +136,21 @@ export function CheckFormModal({
 
   function applyOcrResult(result: OcrResult) {
     setOcrInfo(result);
+    if (result.isStub && !isEditing) setType('payable');
     if (result.amount) setAmountStr(String(result.amount));
     if (result.checkNumber) setCheckNumber(result.checkNumber);
     if (result.bankCode) setBankCode(result.bankCode);
     if (result.bankName) setBankName(result.bankName);
     if (result.payee) setPayee(result.payee);
-    if (result.dueDate) setDueDate(result.dueDate);
+    if (result.dueDate) {
+      setDueDate(result.dueDate);
+    } else if (!isEditing) {
+      // 沒辨識到「應到日期」時清空日期格，絕不默默假填今天造成誤判！
+      setDueDate('');
+    }
+    if (result.issueDate && !note.trim()) {
+      setNote(`開票日：${result.issueDate}`);
+    }
   }
 
   async function handleRunSimulateOcr() {
@@ -225,7 +239,7 @@ export function CheckFormModal({
             </h2>
             <p className="text-xs text-slate-500">
               {isOnline
-                ? '拍照自動壓縮並支援台灣支票 AI 辨識（民國年與大小寫金額防呆）'
+                ? '支援支票正本與支票存根 AI 辨識（自動區分開票日與應到日期）'
                 : '離線模式：可照常拍照壓縮並存於本機，待恢復訊號再辨識或同步'}
             </p>
           </div>
@@ -237,6 +251,22 @@ export function CheckFormModal({
             <X className="h-5 w-5" />
           </button>
         </div>
+
+        {/* 新增模式時提供一鍵切換「📚 批次多張匯入」 */}
+        {!isEditing && onSwitchToBatch && (
+          <div className="flex items-center gap-2 border-b border-slate-100 bg-slate-50/70 px-5 py-2">
+            <span className="rounded-lg bg-[#1e3a5f] px-3 py-1 text-xs font-bold text-white shadow-2xs">
+              單張拍照／手動
+            </span>
+            <button
+              type="button"
+              onClick={onSwitchToBatch}
+              className="rounded-lg px-3 py-1 text-xs font-semibold text-blue-700 hover:bg-blue-50"
+            >
+              📚 批次多張匯入（多張照片／多聯存根）
+            </button>
+          </div>
+        )}
 
         {/* 內容可滾動區 */}
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
@@ -379,7 +409,27 @@ export function CheckFormModal({
             )}
           </div>
 
-          {/* AI 辨識結果與金額防呆提示 */}
+          {/* AI 辨識結果、缺應到日期防呆、多張存根提醒 */}
+          {multiDetectedCount > 1 && onSwitchToBatch && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50 p-3 text-xs text-blue-900">
+              <span>
+                偵測到此照片內共有 <strong>{multiDetectedCount} 張</strong> 支票／存根！目前先帶入第 1 張。
+              </span>
+              <button
+                type="button"
+                onClick={onSwitchToBatch}
+                className="shrink-0 rounded-lg bg-blue-600 px-2.5 py-1 font-bold text-white hover:bg-blue-700"
+              >
+                改用批次匯入
+              </button>
+            </div>
+          )}
+          {ocrInfo?.dueDateMissingWarning && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs font-medium text-amber-900">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+              <div>{ocrInfo.dueDateMissingWarning}</div>
+            </div>
+          )}
           {ocrInfo?.amountMismatchWarning && (
             <div className="flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
@@ -390,10 +440,11 @@ export function CheckFormModal({
             <div className="rounded-xl border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-xs text-blue-800">
               <div className="font-medium">辨識提示</div>
               <div className="mt-0.5">{ocrInfo.confidenceNote}</div>
-              {ocrInfo.amountChinese && (
-                <div className="mt-1 text-blue-700">
-                  辨識國字大寫：{ocrInfo.amountChinese}
-                  {ocrInfo.rawRocDate ? ` ｜ 辨識民國日：${ocrInfo.rawRocDate}` : ''}
+              {(ocrInfo.amountChinese || ocrInfo.rawRocDate || ocrInfo.issueDate) && (
+                <div className="mt-1 flex flex-wrap gap-x-3 text-blue-700">
+                  {ocrInfo.amountChinese && <span>大寫：{ocrInfo.amountChinese}</span>}
+                  {ocrInfo.rawRocDate && <span>到期民國日：{ocrInfo.rawRocDate}</span>}
+                  {ocrInfo.issueDate && <span>開票日：{ocrInfo.issueDate}</span>}
                 </div>
               )}
             </div>
@@ -468,14 +519,21 @@ export function CheckFormModal({
 
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-600">
-                到票日期 * <span className="font-normal text-slate-400">({formatRocDate(dueDate)})</span>
+                到票日期（應到日期）*{' '}
+                <span className="font-normal text-slate-400">
+                  {dueDate ? `(${formatRocDate(dueDate)})` : '(尚未填寫)'}
+                </span>
               </label>
               <input
                 type="date"
                 required
                 value={dueDate}
                 onChange={(e) => setDueDate(e.target.value)}
-                className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm font-medium text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100"
+                className={`w-full rounded-xl border px-3.5 py-2.5 text-sm font-medium focus:outline-none focus:ring-2 ${
+                  !dueDate
+                    ? 'border-amber-500 bg-amber-50 text-amber-900 focus:border-amber-600 focus:ring-amber-100'
+                    : 'border-slate-300 text-slate-900 focus:border-blue-500 focus:ring-blue-100'
+                }`}
               />
             </div>
           </div>

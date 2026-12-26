@@ -27,9 +27,10 @@ import { BatchRemitTab } from './components/BatchRemitTab';
 import { StatsTab } from './components/StatsTab';
 import { SettingsTab } from './components/SettingsTab';
 import { CheckFormModal } from './components/CheckFormModal';
+import { BatchImportModal } from './components/BatchImportModal';
 import { PhotoViewerModal } from './components/PhotoViewerModal';
 
-export const APP_VERSION = 'v1.9';
+export const APP_VERSION = 'v2.0';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('calendar');
@@ -54,8 +55,9 @@ export default function App() {
     }
   }, []);
 
-  // 新增／編輯表單狀態
+  // 新增／編輯表單狀態（支援單張模式與批次多張模式自由切換）
   const [formOpen, setFormOpen] = useState<boolean>(false);
+  const [batchImportOpen, setBatchImportOpen] = useState<boolean>(false);
   const [editingCheck, setEditingCheck] = useState<CheckRecord | null>(null);
   const [formDefaultDate, setFormDefaultDate] = useState<string>(getTodayISO());
 
@@ -181,6 +183,17 @@ export default function App() {
     setSelectedDate(stamped.dueDate);
     setFormOpen(false);
     setEditingCheck(null);
+  }
+
+  async function handleSaveChecksBulk(records: CheckRecord[]) {
+    if (records.length === 0) return;
+    const stamped = records.map((r) => ({ ...r, syncStatus: 'pending' as const }));
+    await saveChecksBulk(stamped);
+    setChecks((prev) =>
+      [...prev, ...stamped].sort((a, b) => a.dueDate.localeCompare(b.dueDate))
+    );
+    setSelectedDate(stamped[0].dueDate);
+    setBatchImportOpen(false);
   }
 
   async function handleCheckpointCheck(updated: CheckRecord) {
@@ -519,7 +532,7 @@ export default function App() {
         </div>
       </nav>
 
-      {/* 拍照匯入／編輯彈窗 */}
+      {/* 拍照匯入／編輯彈窗（單張模式） */}
       {formOpen && (
         <CheckFormModal
           initialRecord={editingCheck}
@@ -528,10 +541,30 @@ export default function App() {
           existingChecks={visibleChecks}
           settings={settings}
           onSave={handleSaveCheck}
+          onSwitchToBatch={() => {
+            setFormOpen(false);
+            setEditingCheck(null);
+            setBatchImportOpen(true);
+          }}
           onClose={() => {
             setFormOpen(false);
             setEditingCheck(null);
           }}
+        />
+      )}
+
+      {/* 批次多張拍照／多聯存根匯入彈窗 */}
+      {batchImportOpen && (
+        <BatchImportModal
+          isOnline={isOnline}
+          existingChecks={visibleChecks}
+          settings={settings}
+          onSaveBulk={handleSaveChecksBulk}
+          onSwitchToSingle={() => {
+            setBatchImportOpen(false);
+            openNewCheckModal();
+          }}
+          onClose={() => setBatchImportOpen(false)}
         />
       )}
 

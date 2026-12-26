@@ -1,15 +1,25 @@
 import { describe, expect, it } from 'vitest';
-import { parseChineseAmount, parseRocToIsoDate } from '../utils/format';
+import {
+  inferDueDateFromShortMonthDay,
+  parseChineseAmount,
+  parseRocToIsoDate
+} from '../utils/format';
 import { findBankByCode, findBankByName } from '../data/taiwanBanks';
 import { generateOfflineQrDataUrl, OFFICIAL_APP_URL } from '../utils/qrCard';
 import { selectBestGeminiModel } from '../services/geminiOcr';
 
 describe('台灣支票防呆解析與離線 QR 生成驗證', () => {
-  it('民國年日期自動正確轉西元 YYYY-MM-DD', () => {
+  it('民國年日期自動正確轉西元 YYYY-MM-DD（含存根點號與跨年簡寫推算）', () => {
     expect(parseRocToIsoDate('115/12/31')).toBe('2026-12-31');
+    expect(parseRocToIsoDate('116.1.9')).toBe('2027-01-09');
     expect(parseRocToIsoDate('116年3月5日')).toBe('2027-03-05');
     expect(parseRocToIsoDate('2026-12-26')).toBe('2026-12-26');
     expect(parseRocToIsoDate('115/13/99')).toBeNull();
+
+    // 存根簡寫：12/26 開票、到期日只寫「1/31」→ 自動推算跨年為 2027-01-31
+    expect(inferDueDateFromShortMonthDay('1/31', '2026-12-26')).toBe('2027-01-31');
+    // 同年：5/10 開票、到期日只寫「6.30」→ 維持同年 2026-06-30
+    expect(inferDueDateFromShortMonthDay('6.30', '2026-05-10')).toBe('2026-06-30');
   });
 
   it('國字大寫金額解析正確（供大小寫金額交叉防呆比對）', () => {
