@@ -407,10 +407,12 @@ export function SettingsTab({
         const keys = await caches.keys();
         await Promise.all(keys.map((k) => caches.delete(k)));
       }
-      window.location.reload();
     } catch {
-      window.location.reload();
+      // 略過快取清除例外
     }
+    // 使用標準官方首頁路徑加時間戳導向，徹底避免 iOS PWA 重整出現 404
+    const baseUrl = window.location.origin + window.location.pathname.replace(/[^/]*$/, '');
+    window.location.replace(`${baseUrl}?updated=${Date.now()}`);
   }
 
   return (
@@ -438,7 +440,7 @@ export function SettingsTab({
             className="inline-flex items-center gap-1 rounded-full border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-40"
           >
             <RefreshCw className="h-3 w-3" />
-            更新至最新版 (v1.8)
+            更新至最新版 (v1.9)
           </button>
           <div className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600">
             <ShieldCheck className="h-3.5 w-3.5 text-blue-600" />

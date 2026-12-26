@@ -1,9 +1,12 @@
 import type { AppSettings, CheckRecord } from '../types';
 
 const DB_NAME = 'check_calendar_db';
-const DB_VERSION = 2;
+const DB_VERSION = 2; // 保持與 v1.8 相容避免 VersionError，搭配 onversionchange 與 onblocked 防鎖死
 const STORE_NAME = 'checks';
-const KV_STORE_NAME = 'kv';
+
+const BG_DB_NAME = 'check_calendar_bg_db';
+const BG_DB_VERSION = 1;
+const BG_STORE_NAME = 'media';
 const CUSTOM_BG_KEY = 'calendar_custom_bg';
 const SETTINGS_KEY = 'check_calendar_settings_v1';
 
@@ -16,34 +19,85 @@ export const DEFAULT_SETTINGS: AppSettings = {
   photoQuality: 0.78
 };
 
-function openDb(): Promise<IDBDatabase> {
+function openIdbSafe(
+  name: string,
+  version: number,
+  onUpgrade: (db: IDBDatabase) => void
+): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error('開啟本機資料庫逾時，請重新整理頁面'));
       }
-      if (!db.objectStoreNames.contains(KV_STORE_NAME)) {
-        db.createObjectStore(KV_STORE_NAME);
+    }, 4500);
+
+    const request = indexedDB.open(name, version);
+    request.onupgradeneeded = () => {
+      onUpgrade(request.result);
+    };
+    request.onblocked = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error('本機資料庫被其他分頁佔用，請關閉多餘分頁後再試'));
       }
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error('無法開啟本機資料庫'));
+    request.onsuccess = () => {
+      const db = request.result;
+      // 允許其他分頁／版本安全接管，不鎖死 iOS PWA
+      db.onversionchange = () => {
+        db.close();
+      };
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(db);
+      }
+    };
+    request.onerror = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(request.error ?? new Error('無法開啟本機資料庫'));
+      }
+    };
+  });
+}
+
+function openDb(): Promise<IDBDatabase> {
+  return openIdbSafe(DB_NAME, DB_VERSION, (db) => {
+    if (!db.objectStoreNames.contains(STORE_NAME)) {
+      db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+    }
+  });
+}
+
+function openBgDb(): Promise<IDBDatabase> {
+  return openIdbSafe(BG_DB_NAME, BG_DB_VERSION, (db) => {
+    if (!db.objectStoreNames.contains(BG_STORE_NAME)) {
+      db.createObjectStore(BG_STORE_NAME);
+    }
   });
 }
 
 export async function loadAllChecks(): Promise<CheckRecord[]> {
-  const db = await openDb();
-  const existing = await new Promise<CheckRecord[]>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readonly');
-    const store = tx.objectStore(STORE_NAME);
-    const req = store.getAll();
-    req.onsuccess = () => resolve((req.result as CheckRecord[]) ?? []);
-    req.onerror = () => reject(req.error ?? new Error('讀取支票資料失敗'));
-  });
+  try {
+    const db = await openDb();
+    const existing = await new Promise<CheckRecord[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.getAll();
+      req.onsuccess = () => resolve((req.result as CheckRecord[]) ?? []);
+      req.onerror = () => reject(req.error ?? new Error('讀取支票資料失敗'));
+    });
 
-  return existing.sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+    return existing.sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+  } catch (err) {
+    console.error('loadAllChecks error:', err);
+    return [];
+  }
 }
 
 export async function saveCheck(record: CheckRecord): Promise<void> {
@@ -91,10 +145,10 @@ export async function clearAllChecks(): Promise<void> {
 
 export async function loadCustomCalendarBg(): Promise<string | null> {
   try {
-    const db = await openDb();
+    const db = await openBgDb();
     return await new Promise<string | null>((resolve, reject) => {
-      const tx = db.transaction(KV_STORE_NAME, 'readonly');
-      const req = tx.objectStore(KV_STORE_NAME).get(CUSTOM_BG_KEY);
+      const tx = db.transaction(BG_STORE_NAME, 'readonly');
+      const req = tx.objectStore(BG_STORE_NAME).get(CUSTOM_BG_KEY);
       req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : null);
       req.onerror = () => reject(req.error);
     });
@@ -104,10 +158,10 @@ export async function loadCustomCalendarBg(): Promise<string | null> {
 }
 
 export async function saveCustomCalendarBg(dataUrl: string | null): Promise<void> {
-  const db = await openDb();
+  const db = await openBgDb();
   await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(KV_STORE_NAME, 'readwrite');
-    const store = tx.objectStore(KV_STORE_NAME);
+    const tx = db.transaction(BG_STORE_NAME, 'readwrite');
+    const store = tx.objectStore(BG_STORE_NAME);
     if (dataUrl) store.put(dataUrl, CUSTOM_BG_KEY);
     else store.delete(CUSTOM_BG_KEY);
     tx.oncomplete = () => resolve();

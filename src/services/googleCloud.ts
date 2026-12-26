@@ -93,7 +93,11 @@ export async function signInGoogle(clientId: string): Promise<{ token: string; e
   if (!clientId.trim()) {
     throw new Error('請先填入你的 Google OAuth Client ID');
   }
-  await loadGisScript();
+
+  // 若 index.html 已預載完成，直接同步呼叫 requestAccessToken，避免 iOS Safari 認定手勢過期阻擋彈窗！
+  if (!window.google?.accounts?.oauth2) {
+    await loadGisScript();
+  }
 
   const token = await new Promise<string>((resolve, reject) => {
     const client = window.google!.accounts.oauth2.initTokenClient({

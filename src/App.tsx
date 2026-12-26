@@ -21,7 +21,7 @@ import {
 import { formatCurrency, getTodayISO } from './utils/format';
 import { isDeviceOnline } from './services/syncEngine';
 import { normalizeTransferPayload } from './utils/cryptoTransfer';
-import { fetchDrivePhotoDataUrl } from './services/googleCloud';
+import { fetchDrivePhotoDataUrl, isGoogleSignedIn } from './services/googleCloud';
 import { CalendarTab } from './components/CalendarTab';
 import { BatchRemitTab } from './components/BatchRemitTab';
 import { StatsTab } from './components/StatsTab';
@@ -29,7 +29,7 @@ import { SettingsTab } from './components/SettingsTab';
 import { CheckFormModal } from './components/CheckFormModal';
 import { PhotoViewerModal } from './components/PhotoViewerModal';
 
-export const APP_VERSION = 'v1.8';
+export const APP_VERSION = 'v1.9';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('calendar');
@@ -68,7 +68,7 @@ export default function App() {
     errorMsg?: string;
   } | null>(null);
 
-  async function handleViewPhoto(check: CheckRecord) {
+  async function handleViewPhoto(check: CheckRecord, allowPromptSignIn = false) {
     const title = `${check.bankName}｜票號 ${check.checkNumber || '無'}｜${formatCurrency(check.amount)}`;
 
     // 1. 本機已有照片直接秒開
@@ -77,8 +77,19 @@ export default function App() {
       return;
     }
 
-    // 2. 沒有本機快取但有雲端 Drive ID → 直接在 App 內透過 Google Drive API 下載原圖並快取至本機！
+    // 2. 沒有本機快取但有雲端 Drive ID
     if (check.driveFileId) {
+      // 若尚未登入 Google 且非從檢視窗內按鈕直接觸發，先顯示清楚的按鈕讓 iPhone 同步手勢授權（避免被 iOS 攔截卡死）
+      if (!isGoogleSignedIn() && !allowPromptSignIn) {
+        setViewerState({
+          check,
+          title,
+          loading: false,
+          errorMsg: '此支票原圖存於你的 Google 雲端硬碟，請點下方按鈕授權登入後立即於 App 內載入（載入後會自動快取於本機，下次免再登入）。'
+        });
+        return;
+      }
+
       setViewerState({ check, title, loading: true });
       try {
         const dataUrl = await fetchDrivePhotoDataUrl(check.driveFileId, settings.googleClientId);
@@ -532,7 +543,7 @@ export default function App() {
           loading={viewerState.loading}
           errorMsg={viewerState.errorMsg}
           externalUrl={viewerState.check.driveFileUrl}
-          onRetry={() => handleViewPhoto(viewerState.check)}
+          onRetry={() => handleViewPhoto(viewerState.check, true)}
           onClose={() => setViewerState(null)}
         />
       )}
